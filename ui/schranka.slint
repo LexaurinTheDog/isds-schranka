@@ -1,0 +1,290 @@
+// isds-schranka: samostatná aplikace pro datové schránky, bez MCP serveru a bez agenta.
+// Vykresluje se softwarově (bez GPU), překresluje se jen při změně.
+import { Button, LineEdit, ComboBox, CheckBox, ScrollView, ListView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct ProfileItem { name: string, detail: string }
+export struct MessageRow { id: string, when: string, party: string, subject: string, status: string }
+export struct FileRow { name: string, size: string }
+
+component Heading inherits Text { font-size: 20px; font-weight: 700; wrap: word-wrap; }
+component Note inherits Text { wrap: word-wrap; color: #555; }
+component Error inherits Text { wrap: word-wrap; color: #b00020; }
+component Field inherits Text { vertical-alignment: center; min-width: 130px; max-width: 130px; }
+
+export component SchrankaApp inherits Window {
+    title: "Datové schránky";
+    preferred-width: 860px;
+    preferred-height: 600px;
+    min-width: 560px;
+    min-height: 460px;
+    default-font-size: 14px;
+
+    in property <string> version;
+    // 0 profily, 1 nový profil, 2 schránka, 3 detail, 4 potvrzení odeslání, 5 o aplikaci
+    in-out property <int> page: 0;
+    in property <[ProfileItem]> profiles;
+    in property <string> store-label;
+    in-out property <string> pending-delete;
+    in property <string> status;
+    in property <string> error;
+    in property <bool> busy;
+    // nový profil
+    in-out property <int> method: 1;
+    in-out property <bool> test-env;
+    in-out property <string> profile-name;
+    in-out property <string> username;
+    in-out property <string> secret;
+    // schránka
+    in property <string> box-label;
+    in-out property <int> tab: 0;             // 0 doručené, 1 odeslané, 2 nová zpráva
+    in property <bool> inbox-confirmed;
+    in property <[MessageRow]> received;
+    in property <[MessageRow]> sent;
+    // detail
+    in property <string> d-subject;
+    in property <string> d-meta;
+    in property <[FileRow]> d-files;
+    in property <bool> d-received;
+    // nová zpráva
+    in-out property <string> n-recipient;
+    in-out property <string> n-recipient-name;
+    in-out property <string> n-subject;
+    in-out property <string> n-to-hands;
+    in-out property <bool> n-personal;
+    in property <[FileRow]> n-files;
+    in property <string> confirm-text;
+    in-out property <bool> confirm-check;
+
+    callback login(string);
+    callback add-profile();
+    callback verify-and-save();
+    callback delete-profile(string);
+    callback cancel();
+    callback logout();
+    callback load-inbox();
+    callback load-sent();
+    callback open-message(bool, string);
+    callback save-files();
+    callback save-zfo();
+    callback save-delivery-info();
+    callback lookup-recipient();
+    callback add-files();
+    callback remove-file(int);
+    callback review-send();
+    callback send-confirmed();
+    callback open-url(string);
+
+    VerticalBox {
+        // ---------- 0 výběr profilu ----------
+        if page == 0: VerticalBox {
+            Heading { text: "Datové schránky"; }
+            Note { text: "Samostatná aplikace. Nemá server pro agenty a její přihlašovací údaje jsou uložené odděleně (" + store-label + ", služba isds-schranka), takže je isds-mcp nenajde."; }
+            if profiles.length == 0: Note { text: "Zatím nemáte uloženou žádnou schránku."; }
+            ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    for p in profiles: HorizontalBox {
+                        padding: 0;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: p.name; font-weight: 700; }
+                            Note { text: p.detail; }
+                        }
+                        if pending-delete != p.name: Button { text: "Přihlásit"; primary: true; enabled: !busy; clicked => { login(p.name); } }
+                        if pending-delete != p.name: Button { text: "Smazat…"; enabled: !busy; clicked => { pending-delete = p.name; } }
+                        if pending-delete == p.name: Button { text: "Opravdu smazat"; clicked => { delete-profile(p.name); pending-delete = ""; } }
+                        if pending-delete == p.name: Button { text: "Ne"; clicked => { pending-delete = ""; } }
+                    }
+                }
+            }
+            if status != "": Note { text: status; }
+            if error != "": Error { text: error; }
+            HorizontalBox {
+                padding: 0;
+                Button { text: "Přidat schránku…"; enabled: !busy; clicked => { add-profile(); } }
+                if busy: Button { text: "Zrušit"; clicked => { cancel(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "O aplikaci"; clicked => { page = 5; } }
+            }
+        }
+
+        // ---------- 1 nový profil ----------
+        if page == 1: VerticalBox {
+            Heading { text: "Přidat datovou schránku"; }
+            HorizontalBox { padding: 0; Field { text: "Název profilu"; } LineEdit { text <=> profile-name; enabled: !busy; } }
+            HorizontalBox {
+                padding: 0;
+                Field { text: "Přihlášení"; }
+                ComboBox { model: ["Mobilní klíč", "Jméno a heslo"]; current-index <=> method; enabled: !busy; }
+            }
+            HorizontalBox { padding: 0; Field { text: "Přihlašovací jméno"; } LineEdit { text <=> username; enabled: !busy; } }
+            HorizontalBox {
+                padding: 0;
+                Field { text: method == 0 ? "Komunikační kód" : "Heslo"; }
+                LineEdit { text <=> secret; input-type: password; enabled: !busy; }
+            }
+            CheckBox { text: "Testovací prostředí (czebox.cz)"; checked <=> test-env; enabled: !busy; }
+            Note { text: method == 0 ? "Po stisknutí Ověřit potvrďte přihlášení v aplikaci Mobilní klíč eGovernmentu." : "Heslo se uloží jen do úložiště systému. Tato aplikace ho nikomu dalšímu nepředává."; }
+            if status != "": Note { text: status; }
+            if error != "": Error { text: error; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalBox {
+                padding: 0;
+                Button { text: busy ? "Zrušit" : "Zpět"; clicked => { if (busy) { cancel(); } else { page = 0; } } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Ověřit a uložit"; primary: true; enabled: !busy && username != "" && secret != ""; clicked => { verify-and-save(); } }
+            }
+        }
+
+        // ---------- 2 schránka ----------
+        if page == 2: VerticalBox {
+            HorizontalBox {
+                padding: 0;
+                Text { text: box-label; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                Button { text: "Odhlásit"; enabled: !busy; clicked => { logout(); } }
+            }
+            HorizontalBox {
+                padding: 0;
+                Button { text: "Doručené"; primary: tab == 0; clicked => { tab = 0; } }
+                Button { text: "Odeslané"; primary: tab == 1; clicked => { tab = 1; if (sent.length == 0) { load-sent(); } } }
+                Button { text: "Nová zpráva"; primary: tab == 2; clicked => { tab = 2; } }
+                Rectangle { horizontal-stretch: 1; }
+                if tab == 0 && inbox-confirmed: Button { text: "Obnovit"; enabled: !busy; clicked => { load-inbox(); } }
+                if tab == 1: Button { text: "Obnovit"; enabled: !busy; clicked => { load-sent(); } }
+            }
+            if tab == 0 && !inbox-confirmed: VerticalBox {
+                padding: 0;
+                Note { text: "Načtením seznamu doručených zpráv se dosud nedoručené zprávy považují za doručené (§ 17 odst. 3 zákona č. 300/2008 Sb.). Od doručení běží lhůty."; }
+                HorizontalBox { padding: 0; Button { text: "Rozumím, načíst doručené"; primary: true; enabled: !busy; clicked => { load-inbox(); } } Rectangle { horizontal-stretch: 1; } }
+                Rectangle { vertical-stretch: 1; }
+            }
+            if tab == 0 && inbox-confirmed: ListView {
+                for m in received: TouchArea {
+                    height: 44px;
+                    clicked => { open-message(true, m.id); }
+                    Rectangle { background: parent.has-hover ? #eef3fb : transparent; }
+                    HorizontalLayout {
+                        padding: 4px; spacing: 10px;
+                        Text { text: m.when; min-width: 130px; max-width: 130px; vertical-alignment: center; color: #555; }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: m.subject; overflow: elide; font-weight: 600; }
+                            Text { text: m.party; overflow: elide; color: #555; }
+                        }
+                        Text { text: m.status; min-width: 150px; max-width: 150px; vertical-alignment: center; overflow: elide; color: #555; }
+                    }
+                }
+            }
+            if tab == 1: ListView {
+                for m in sent: TouchArea {
+                    height: 44px;
+                    clicked => { open-message(false, m.id); }
+                    Rectangle { background: parent.has-hover ? #eef3fb : transparent; }
+                    HorizontalLayout {
+                        padding: 4px; spacing: 10px;
+                        Text { text: m.when; min-width: 130px; max-width: 130px; vertical-alignment: center; color: #555; }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: m.subject; overflow: elide; font-weight: 600; }
+                            Text { text: m.party; overflow: elide; color: #555; }
+                        }
+                        Text { text: m.status; min-width: 150px; max-width: 150px; vertical-alignment: center; overflow: elide; color: #555; }
+                    }
+                }
+            }
+            if tab == 2: VerticalBox {
+                padding: 0;
+                HorizontalBox {
+                    padding: 0;
+                    Field { text: "ID schránky adresáta"; }
+                    LineEdit { text <=> n-recipient; enabled: !busy; edited => { n-recipient-name = ""; } }
+                    Button { text: "Vyhledat"; enabled: !busy && n-recipient != ""; clicked => { lookup-recipient(); } }
+                }
+                if n-recipient-name != "": Note { text: n-recipient-name; }
+                HorizontalBox { padding: 0; Field { text: "Věc"; } LineEdit { text <=> n-subject; enabled: !busy; } }
+                HorizontalBox { padding: 0; Field { text: "K rukám (nepovinné)"; } LineEdit { text <=> n-to-hands; enabled: !busy; } }
+                CheckBox { text: "Do vlastních rukou"; checked <=> n-personal; enabled: !busy; }
+                HorizontalBox {
+                    padding: 0;
+                    Text { text: "Dokumenty (první je hlavní)"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    Button { text: "Přidat soubory…"; enabled: !busy; clicked => { add-files(); } }
+                }
+                ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        for f[i] in n-files: HorizontalBox {
+                            padding: 0;
+                            Text { text: f.name; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { text: f.size; color: #555; vertical-alignment: center; }
+                            Button { text: "Odebrat"; enabled: !busy; clicked => { remove-file(i); } }
+                        }
+                    }
+                }
+                HorizontalBox {
+                    padding: 0;
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Zkontrolovat a odeslat…"; primary: true; enabled: !busy && n-recipient != "" && n-subject != "" && n-files.length > 0; clicked => { review-send(); } }
+                }
+            }
+            if status != "": Note { text: status; }
+            if error != "": Error { text: error; }
+        }
+
+        // ---------- 3 detail ----------
+        if page == 3: VerticalBox {
+            Heading { text: d-subject; }
+            Note { text: d-meta; }
+            Text { text: d-received ? "Přílohy" : "Přílohy odeslané zprávy jsou obsažené v podepsané zprávě ZFO."; font-weight: 600; wrap: word-wrap; }
+            ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    for f in d-files: HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: f.name; overflow: elide; horizontal-stretch: 1; }
+                        Text { text: f.size; color: #555; }
+                    }
+                }
+            }
+            if status != "": Note { text: status; }
+            if error != "": Error { text: error; }
+            HorizontalBox {
+                padding: 0;
+                Button { text: "Zpět"; enabled: !busy; clicked => { page = 2; } }
+                Rectangle { horizontal-stretch: 1; }
+                if d-received: Button { text: "Uložit přílohy…"; primary: true; enabled: !busy && d-files.length > 0; clicked => { save-files(); } }
+                if !d-received: Button { text: "Uložit doručenku…"; enabled: !busy; clicked => { save-delivery-info(); } }
+                Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-zfo(); } }
+            }
+        }
+
+        // ---------- 4 potvrzení odeslání ----------
+        if page == 4: VerticalBox {
+            Heading { text: "Odeslat datovou zprávu?"; }
+            Text { text: confirm-text; wrap: word-wrap; }
+            Note { text: "Odeslání je nevratné. Zpráva se po odeslání nedá zrušit ani změnit."; }
+            CheckBox { text: "Zkontroloval(a) jsem adresáta, věc i přílohy."; checked <=> confirm-check; enabled: !busy; }
+            if status != "": Note { text: status; }
+            if error != "": Error { text: error; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalBox {
+                padding: 0;
+                Button { text: "Zpět k úpravám"; enabled: !busy; clicked => { page = 2; } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Odeslat"; primary: true; enabled: !busy && confirm-check; clicked => { send-confirmed(); } }
+            }
+        }
+
+        // ---------- 5 o aplikaci ----------
+        if page == 5: VerticalBox {
+            Heading { text: "Datové schránky " + version; }
+            Text { text: "Autor: JUDr. Vojtěch Říha, Ph.D."; }
+            Text { text: "Organizace: RIHA legal advokátní kancelář s.r.o."; }
+            Note { text: "Licence MIT. Aplikace komunikuje přímo s Informačním systémem datových schránek a s nikým jiným."; }
+            HorizontalBox { padding: 0; Button { text: "Zdrojový kód"; clicked => { open-url("https://github.com/LexaurinTheDog/isds-schranka"); } } Rectangle { horizontal-stretch: 1; } }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalBox { padding: 0; Button { text: "Zpět"; clicked => { page = 0; } } Rectangle { horizontal-stretch: 1; } }
+        }
+    }
+}

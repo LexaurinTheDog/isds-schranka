@@ -1,0 +1,647 @@
+//! isds-schranka: samostatná aplikace pro datové schránky, zcela bez MCP serveru a bez agenta.
+//!
+//! Izolace (úroveň 1): přihlašovací údaje jsou v úložišti systému pod službou `isds-schranka:…`
+//! a profily v `~/.isds-schranka/profiles.json`. Server isds-mcp čte jen `isds-mcp:…` a `~/.isds-mcp`,
+//! takže údaje této aplikace nenajde. Proti jinému programu téhož uživatele to nechrání
+//! (to řeší až úroveň 2: přístupová práva položek v Klíčence po podpisu Developer ID).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[allow(dead_code)]
+mod store;
+#[allow(dead_code)]
+mod profile;
+#[allow(dead_code)]
+mod verify;
+mod ops;
+
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use zeroize::Zeroizing;
+
+use ops::{Attachment, Envelope};
+use profile::{delete_profile, free_name, read_profiles, save_profile, state_dir, valid_profile};
+use store::Store;
+use verify::{Session, VerifyError};
+
+slint::include_modules!();
+
+const NAMESPACE: &str = "isds-schranka";
+
+#[derive(Default)]
+struct State {
+    session: Option<Arc<Session>>,
+    cancel: Arc<AtomicBool>,
+    detail: Option<(String, bool, Vec<Attachment>)>,
+    outgoing: Vec<Attachment>,
+}
+
+type Shared = Arc<Mutex<State>>;
+
+fn profiles() -> Result<Value, String> {
+    read_profiles(&state_dir().join("profiles.json"))
+}
+
+fn size(n: usize) -> String {
+    match n {
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{} kB", n >> 10),
+        n => format!("{n} B"),
+    }
+}
+
+/// 2026-03-05T09:41:00.123+01:00 → 05.03.2026 09:41
+fn when(t: &str) -> String {
+    let b = t.as_bytes();
+    if b.len() >= 16 && b[4] == b'-' && b[10] == b'T' {
+        format!("{}.{}.{} {}", &t[8..10], &t[5..7], &t[0..4], &t[11..16])
+    } else {
+        t.to_string()
+    }
+}
+
+fn err_text(e: VerifyError) -> String {
+    match e {
+        VerifyError::Cancelled => "Zrušeno.".into(),
+        e => e.message().to_string(),
+    }
+}
+
+fn open_url(url: &str) {
+    use std::process::Command;
+    let _ = if cfg!(target_os = "macos") {
+        Command::new("/usr/bin/open").arg(url).spawn()
+    } else if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        Command::new(format!(r"{root}\explorer.exe")).arg(url).spawn()
+    } else {
+        Command::new("/usr/bin/xdg-open").arg(url).spawn()
+    };
+}
+
+/// Run `job` off the UI thread, then `done` on it. Errors land in the `error` property.
+fn work<T: Send + 'static>(
+    weak: &Weak<SchrankaApp>,
+    status: &str,
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+    done: impl FnOnce(&SchrankaApp, T) + Send + 'static,
+) {
+    if let Some(a) = weak.upgrade() {
+        a.set_busy(true);
+        a.set_error(SharedString::new());
+        a.set_status(status.into());
+    }
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let r = job();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(a) = weak.upgrade() {
+                a.set_busy(false);
+                a.set_status(SharedString::new());
+                match r {
+                    Ok(v) => done(&a, v),
+                    Err(e) => a.set_error(e.into()),
+                }
+            }
+        });
+    });
+}
+
+fn refresh_profiles(a: &SchrankaApp) {
+    let rows: Vec<ProfileItem> = match profiles() {
+        Ok(d) => d["profiles"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(name, p)| {
+                        let method = if p["method"] == "mobile_key" { "Mobilní klíč" } else { "jméno a heslo" };
+                        let env = if p["environment"] == "test" { ", testovací prostředí" } else { "" };
+                        let owner = p["box_name"].as_str().unwrap_or("");
+                        let id = p["box_id"].as_str().unwrap_or("");
+                        ProfileItem {
+                            name: name.as_str().into(),
+                            detail: format!("{owner} ({id}) · {method}{env}").into(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(e) => {
+            a.set_error(format!("Seznam profilů nelze načíst: {e}").into());
+            vec![]
+        }
+    };
+    a.set_profiles(ModelRc::new(VecModel::from(rows)));
+}
+
+fn rows(list: &[Envelope], received: bool) -> ModelRc<MessageRow> {
+    let v: Vec<MessageRow> = list
+        .iter()
+        .map(|m| MessageRow {
+            id: m.dm_id.as_str().into(),
+            when: when(&m.delivery_time).into(),
+            party: if received { format!("{} ({})", m.sender, m.sender_box) } else { format!("{} ({})", m.recipient, m.recipient_box) }.into(),
+            subject: m.subject.as_str().into(),
+            status: ops::status_text(m.status).into(),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(v))
+}
+
+fn file_rows(files: &[Attachment]) -> ModelRc<FileRow> {
+    let v: Vec<FileRow> =
+        files.iter().map(|f| FileRow { name: f.name.as_str().into(), size: size(f.content.len()).into() }).collect();
+    ModelRc::new(VecModel::from(v))
+}
+
+fn session(st: &Shared) -> Result<Arc<Session>, String> {
+    st.lock().unwrap().session.clone().ok_or_else(|| "Nejste přihlášeni.".to_string())
+}
+
+fn enter_box(a: &SchrankaApp, st: &Shared, s: Session, label: String) {
+    st.lock().unwrap().session = Some(Arc::new(s));
+    a.set_box_label(label.into());
+    a.set_tab(0);
+    a.set_inbox_confirmed(false);
+    a.set_received(ModelRc::default());
+    a.set_sent(ModelRc::default());
+    a.set_secret(SharedString::new());
+    a.set_page(2);
+}
+
+fn save_dialog(name: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new().set_file_name(ops::safe_filename(name, "zprava")).save_file()
+}
+
+fn write_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    std::fs::write(path, data).map_err(|e| format!("Soubor {} nelze uložit: {e}", path.display()))
+}
+
+fn main() -> ExitCode {
+    store::set_namespace(NAMESPACE);
+    let app = match SchrankaApp::new() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Okno aplikace nelze otevřít ({e}).");
+            return ExitCode::FAILURE;
+        }
+    };
+    app.set_version(env!("CARGO_PKG_VERSION").into());
+    app.set_store_label(Store::Keyring.label().into());
+    refresh_profiles(&app);
+    let st: Shared = Arc::new(Mutex::new(State::default()));
+    let weak = app.as_weak();
+
+    app.on_open_url(|u| open_url(&u));
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_cancel(move || {
+        s.lock().unwrap().cancel.store(true, Ordering::Relaxed);
+        if let Some(a) = w.upgrade() {
+            a.set_status("Ruším…".into());
+        }
+    });
+
+    let w = weak.clone();
+    app.on_add_profile(move || {
+        let Some(a) = w.upgrade() else { return };
+        let data = profiles().unwrap_or_else(|_| json!({"profiles": {}}));
+        a.set_profile_name(free_name(&data, "schranka").into());
+        a.set_username(SharedString::new());
+        a.set_secret(SharedString::new());
+        a.set_error(SharedString::new());
+        a.set_page(1);
+    });
+
+    let w = weak.clone();
+    app.on_delete_profile(move |name| {
+        let Some(a) = w.upgrade() else { return };
+        match profiles().and_then(|d| delete_profile(&state_dir(), d, &name, &Store::Keyring)) {
+            Ok(()) => a.set_status(format!("Profil „{name}“ i jeho údaje jsou smazány.").into()),
+            Err(e) => a.set_error(format!("Smazání selhalo: {e}").into()),
+        }
+        refresh_profiles(&a);
+    });
+
+    // Ověření a uložení nového profilu; po úspěchu rovnou otevře schránku.
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_verify_and_save(move || {
+        let Some(a) = w.upgrade() else { return };
+        let name = a.get_profile_name().trim().to_string();
+        if !valid_profile(&name) {
+            a.set_error("Název profilu: 1–32 znaků, jen písmena bez diakritiky, číslice, _ a -.".into());
+            return;
+        }
+        let username = Zeroizing::new(a.get_username().trim().to_string());
+        let secret = Zeroizing::new(a.get_secret().to_string());
+        let mobile = a.get_method() == 0;
+        let test = a.get_test_env();
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.lock().unwrap().cancel = cancel.clone();
+        let w2 = w.clone();
+        work(
+            &w,
+            if mobile { "Čekám na potvrzení v aplikaci Mobilní klíč…" } else { "Ověřuji přihlášení…" },
+            move || {
+                let session = if mobile {
+                    let w3 = w2.clone();
+                    Session::mobile_key(&username, &secret, test, &cancel, move || {
+                        let _ = w3.upgrade_in_event_loop(|a| a.set_status("Potvrďte přihlášení v telefonu.".into()));
+                    })
+                } else {
+                    Ok(Session::password(&username, &secret, test))
+                }
+                .map_err(err_text)?;
+                let acc = session.account().map_err(err_text)?;
+                let data = profiles()?;
+                let p = json!({
+                    "method": if mobile { "mobile_key" } else { "password" },
+                    "environment": if test { "test" } else { "prod" },
+                    "box_id": acc.box_id,
+                    "box_name": acc.box_name,
+                });
+                save_profile(&state_dir(), data, &name, p, false, &Store::Keyring, (&username, &secret))
+                    .map_err(|e| format!("Přihlášení je v pořádku, ale uložení selhalo: {e}"))?;
+                Ok((session, format!("{} ({})", acc.box_name, acc.box_id)))
+            },
+            {
+                let s = s.clone();
+                move |a, (session, label)| {
+                    refresh_profiles(a);
+                    enter_box(a, &s, session, label);
+                }
+            },
+        );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_login(move |name| {
+        let name = name.to_string();
+        let prof = match profiles() {
+            Ok(d) => d["profiles"][&name].clone(),
+            Err(e) => {
+                if let Some(a) = w.upgrade() {
+                    a.set_error(e.into());
+                }
+                return;
+            }
+        };
+        let Some(rev) = prof["revision"].as_str().map(String::from) else { return };
+        let mobile = prof["method"] == "mobile_key";
+        let test = prof["environment"] == "test";
+        let label = format!("{} ({})", prof["box_name"].as_str().unwrap_or(&name), prof["box_id"].as_str().unwrap_or(""));
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.lock().unwrap().cancel = cancel.clone();
+        let w2 = w.clone();
+        work(
+            &w,
+            if mobile { "Čekám na potvrzení v aplikaci Mobilní klíč…" } else { "Přihlašuji…" },
+            move || {
+                let key = format!("{name}:{rev}");
+                let username = Store::get(&format!("{key}:username"))?;
+                let secret = Store::get(&format!("{key}:secret"))?;
+                let session = if mobile {
+                    let w3 = w2.clone();
+                    Session::mobile_key(&username, &secret, test, &cancel, move || {
+                        let _ = w3.upgrade_in_event_loop(|a| a.set_status("Potvrďte přihlášení v telefonu.".into()));
+                    })
+                } else {
+                    Ok(Session::password(&username, &secret, test))
+                }
+                .map_err(err_text)?;
+                // Ověří přihlášení (jen údaje o schránce, nic se nedoručuje).
+                session.account().map_err(err_text)?;
+                Ok(session)
+            },
+            {
+                let s = s.clone();
+                move |a, session| enter_box(a, &s, session, label)
+            },
+        );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_logout(move || {
+        let mut g = s.lock().unwrap();
+        g.session = None; // Drop odhlásí relaci Mobilního klíče
+        g.detail = None;
+        g.outgoing.clear();
+        drop(g);
+        if let Some(a) = w.upgrade() {
+            a.set_received(ModelRc::default());
+            a.set_sent(ModelRc::default());
+            a.set_n_files(ModelRc::default());
+            a.set_n_recipient(SharedString::new());
+            a.set_n_recipient_name(SharedString::new());
+            a.set_n_subject(SharedString::new());
+            a.set_n_to_hands(SharedString::new());
+            a.set_status(SharedString::new());
+            a.set_error(SharedString::new());
+            a.set_page(0);
+        }
+    });
+
+    for received in [true, false] {
+        let w = weak.clone();
+        let s = st.clone();
+        let f = move || {
+            let s = s.clone();
+            work(
+                &w,
+                "Načítám seznam zpráv…",
+                move || ops::list(&*session(&s)?, received, 1000).map_err(err_text),
+                move |a, list| {
+                    if received {
+                        a.set_inbox_confirmed(true);
+                        a.set_received(rows(&list, true));
+                    } else {
+                        a.set_sent(rows(&list, false));
+                    }
+                    if list.is_empty() {
+                        a.set_status("Žádné zprávy.".into());
+                    }
+                },
+            )
+        };
+        if received {
+            app.on_load_inbox(f);
+        } else {
+            app.on_load_sent(f);
+        }
+    }
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_open_message(move |received, id| {
+        let id = id.to_string();
+        let s2 = s.clone();
+        let (list, idx) = {
+            let Some(a) = w.upgrade() else { return };
+            let model = if received { a.get_received() } else { a.get_sent() };
+            let idx = (0..slint::Model::row_count(&model)).find(|&i| slint::Model::row_data(&model, i).map(|r| r.id == id.as_str()).unwrap_or(false));
+            (model, idx)
+        };
+        let row = idx.and_then(|i| slint::Model::row_data(&list, i));
+        work(
+            &w,
+            "Stahuji zprávu…",
+            move || {
+                if received {
+                    let (env, files) = ops::download_received(&*session(&s2)?, &id).map_err(err_text)?;
+                    Ok((id, Some(env), files))
+                } else {
+                    Ok((id, None, Vec::<Attachment>::new()))
+                }
+            },
+            {
+                let s = s.clone();
+                move |a: &SchrankaApp, (id, env, files): (String, Option<Envelope>, Vec<Attachment>)| {
+                    let (subject, meta) = match (&env, &row) {
+                        (Some(e), _) => (
+                            e.subject.clone(),
+                            format!(
+                                "Odesílatel: {} ({})\nDodáno: {}   ID zprávy: {}{}{}",
+                                e.sender, e.sender_box, when(&e.delivery_time), e.dm_id,
+                                if e.to_hands.is_empty() { String::new() } else { format!("\nK rukám: {}", e.to_hands) },
+                                if e.personal_delivery { "\nDo vlastních rukou" } else { "" }
+                            ),
+                        ),
+                        (None, Some(r)) => (r.subject.to_string(), format!("Adresát: {}\nDodáno: {}   ID zprávy: {}\nStav: {}", r.party, r.when, r.id, r.status)),
+                        _ => (String::new(), String::new()),
+                    };
+                    a.set_d_subject(subject.into());
+                    a.set_d_meta(meta.into());
+                    a.set_d_files(file_rows(&files));
+                    a.set_d_received(received);
+                    s.lock().unwrap().detail = Some((id, received, files));
+                    a.set_page(3);
+                }
+            },
+        );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_save_files(move || {
+        let Some(a) = w.upgrade() else { return };
+        let g = s.lock().unwrap();
+        let Some((id, _, files)) = g.detail.as_ref() else { return };
+        let Some(dir) = rfd::FileDialog::new().set_title("Složka pro přílohy").pick_folder() else { return };
+        let mut n = 0;
+        for (i, f) in files.iter().enumerate() {
+            let name = ops::safe_filename(&f.name, &format!("{id}_priloha_{}", i + 1));
+            match write_file(&ops::unique_path(&dir, &name), &f.content) {
+                Ok(()) => n += 1,
+                Err(e) => {
+                    a.set_error(e.into());
+                    return;
+                }
+            }
+        }
+        a.set_status(format!("Uloženo {n} příloh do {}.", dir.display()).into());
+    });
+
+    for delivery in [false, true] {
+        let w = weak.clone();
+        let s = st.clone();
+        let f = move || {
+            let Some((id, received, _)) = s.lock().unwrap().detail.as_ref().map(|d| (d.0.clone(), d.1, ())) else { return };
+            let name = if delivery { format!("DD_{id}.zfo") } else { format!("{}_{id}.zfo", if received { "DZ" } else { "ODZ" }) };
+            let Some(path) = save_dialog(&name) else { return };
+            let s = s.clone();
+            work(
+                &w,
+                "Stahuji podepsanou zprávu…",
+                move || {
+                    let sess = session(&s)?;
+                    let data = if delivery { ops::signed_delivery_info(&sess, &id) } else { ops::signed_zfo(&sess, &id, received) }
+                        .map_err(err_text)?;
+                    write_file(&path, &data)?;
+                    Ok(path)
+                },
+                |a, p| a.set_status(format!("Uloženo: {}", p.display()).into()),
+            );
+        };
+        if delivery {
+            app.on_save_delivery_info(f);
+        } else {
+            app.on_save_zfo(f);
+        }
+    }
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_lookup_recipient(move || {
+        let Some(a) = w.upgrade() else { return };
+        let id = a.get_n_recipient().to_string();
+        let s = s.clone();
+        work(
+            &w,
+            "Hledám schránku…",
+            move || ops::find_box(&*session(&s)?, &id).map_err(err_text),
+            |a, r| match r {
+                Some((name, ty)) => a.set_n_recipient_name(format!("{name} (typ {ty})").into()),
+                None => a.set_error("Schránka s tímto ID nebyla nalezena nebo není dostupná.".into()),
+            },
+        );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_add_files(move || {
+        let Some(a) = w.upgrade() else { return };
+        let Some(paths) = rfd::FileDialog::new().set_title("Dokumenty k odeslání").pick_files() else { return };
+        let mut g = s.lock().unwrap();
+        for p in paths {
+            match std::fs::read(&p) {
+                Ok(content) => {
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    g.outgoing.push(Attachment { mime: ops::mime_for(&name).into(), name, content });
+                }
+                Err(e) => a.set_error(format!("Soubor {} nelze přečíst: {e}", p.display()).into()),
+            }
+        }
+        a.set_n_files(file_rows(&g.outgoing));
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_remove_file(move |i| {
+        let Some(a) = w.upgrade() else { return };
+        let mut g = s.lock().unwrap();
+        if (i as usize) < g.outgoing.len() {
+            g.outgoing.remove(i as usize);
+        }
+        a.set_n_files(file_rows(&g.outgoing));
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_review_send(move || {
+        let Some(a) = w.upgrade() else { return };
+        let Some(rec) = ops::valid_box_id(&a.get_n_recipient()) else {
+            a.set_error("ID schránky adresáta má 7 znaků (a–z, 0–9).".into());
+            return;
+        };
+        let g = s.lock().unwrap();
+        let total: usize = g.outgoing.iter().map(|f| f.content.len()).sum();
+        let files = g.outgoing.iter().map(|f| format!("  • {} ({})", f.name, size(f.content.len()))).collect::<Vec<_>>().join("\n");
+        let name = a.get_n_recipient_name();
+        let to_hands = a.get_n_to_hands();
+        a.set_confirm_text(
+            format!(
+                "Z: {}\nAdresát: {rec}{}\nVěc: {}{}{}\nDokumenty ({}, celkem {}):\n{files}",
+                a.get_box_label(),
+                if name.is_empty() { " (neověřeno vyhledáním)".to_string() } else { format!(" – {name}") },
+                a.get_n_subject().trim(),
+                if to_hands.trim().is_empty() { String::new() } else { format!("\nK rukám: {}", to_hands.trim()) },
+                if a.get_n_personal() { "\nDo vlastních rukou" } else { "" },
+                g.outgoing.len(),
+                size(total),
+            )
+            .into(),
+        );
+        a.set_confirm_check(false);
+        a.set_error(SharedString::new());
+        a.set_page(4);
+    });
+
+    // Jediné místo, které odesílá. Spustí se jen tlačítkem Odeslat po zaškrtnutí potvrzení.
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_send_confirmed(move || {
+        let Some(a) = w.upgrade() else { return };
+        if !a.get_confirm_check() {
+            return;
+        }
+        let m = ops::Outgoing {
+            recipient: a.get_n_recipient().to_string(),
+            subject: a.get_n_subject().to_string(),
+            to_hands: a.get_n_to_hands().to_string(),
+            personal_delivery: a.get_n_personal(),
+            files: s.lock().unwrap().outgoing.clone(),
+        };
+        let s2 = s.clone();
+        work(
+            &w,
+            "Odesílám…",
+            move || ops::send(&*session(&s2)?, &m).map_err(err_text),
+            {
+                let s = s.clone();
+                move |a, id| {
+                    s.lock().unwrap().outgoing.clear();
+                    a.set_n_files(ModelRc::default());
+                    a.set_n_recipient(SharedString::new());
+                    a.set_n_recipient_name(SharedString::new());
+                    a.set_n_subject(SharedString::new());
+                    a.set_n_to_hands(SharedString::new());
+                    a.set_n_personal(false);
+                    a.set_confirm_check(false);
+                    a.set_sent(ModelRc::default());
+                    a.set_tab(1);
+                    a.set_page(2);
+                    a.set_status(format!("Zpráva odeslána, ID {id}.").into());
+                }
+            },
+        );
+    });
+
+    // Debug builds only: open a given page with sample data for screenshots (no network, no credentials).
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var("ISDS_SCHRANKA_DEBUG_PAGE").ok().and_then(|v| v.parse::<i32>().ok()) {
+        let sample = |id: &str, t: &str, who: &str, subj: &str, st: i32| Envelope {
+            dm_id: id.into(), delivery_time: t.into(), sender: who.into(), sender_box: "abc1234".into(),
+            recipient: who.into(), recipient_box: "xyz7890".into(), subject: subj.into(), status: st, ..Default::default()
+        };
+        let inbox = vec![
+            sample("1820090001", "2026-12-30T09:41:00", "Obvodní soud pro Prahu 5", "Usnesení – 12 C 345/2026", 6),
+            sample("1820090002", "2026-12-29T14:05:00", "Finanční úřad pro hlavní město Prahu", "Výzva k podání vysvětlení", 7),
+            sample("1820090003", "2026-12-22T08:12:00", "Česká správa sociálního zabezpečení", "Potvrzení o přijetí podání", 5),
+        ];
+        app.set_profiles(ModelRc::new(VecModel::from(vec![
+            ProfileItem { name: "kancelar".into(), detail: "Ukázková kancelář s.r.o. (abc1234) · jméno a heslo".into() },
+            ProfileItem { name: "osobni".into(), detail: "Jan Ukázka (def5678) · Mobilní klíč".into() },
+        ])));
+        app.set_box_label("Ukázková kancelář s.r.o. (abc1234)".into());
+        app.set_received(rows(&inbox, true));
+        app.set_sent(rows(&inbox, false));
+        app.set_d_subject("Usnesení – 12 C 345/2026".into());
+        app.set_d_meta("Odesílatel: Obvodní soud pro Prahu 5 (abc1234)\nDodáno: 30.12.2026 09:41   ID zprávy: 1820090001".into());
+        app.set_d_received(true);
+        let files = vec![
+            Attachment { name: "usneseni.pdf".into(), mime: String::new(), content: vec![0; 156_148] },
+            Attachment { name: "pouceni.pdf".into(), mime: String::new(), content: vec![0; 41_000] },
+        ];
+        app.set_d_files(file_rows(&files));
+        app.set_n_recipient("xyz7890".into());
+        app.set_n_recipient_name("Obvodní soud pro Prahu 5, Praha 5 (typ OVM)".into());
+        app.set_n_subject("Návrh na vydání platebního rozkazu".into());
+        app.set_n_files(file_rows(&files));
+        app.set_confirm_text("Z: Ukázková kancelář s.r.o. (abc1234)\nAdresát: xyz7890 – Obvodní soud pro Prahu 5, Praha 5 (typ OVM)\nVěc: Návrh na vydání platebního rozkazu\nDokumenty (2, celkem 192 kB):\n  • usneseni.pdf (152 kB)\n  • pouceni.pdf (40 kB)".into());
+        match p {
+            20..=22 => {
+                app.set_inbox_confirmed(true);
+                app.set_tab(p - 20);
+                app.set_page(2);
+            }
+            p => app.set_page(p),
+        }
+    }
+
+    let r = app.run();
+    st.lock().unwrap().session = None;
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Okno aplikace selhalo ({e}).");
+            ExitCode::FAILURE
+        }
+    }
+}

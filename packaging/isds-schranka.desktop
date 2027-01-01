@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Datové schránky
+Name[en]=Czech data boxes
+Comment=Samostatná aplikace pro datové schránky, bez propojení s AI agenty
+Exec=@BIN@
+Terminal=false
+Categories=Office;Network;
+Keywords=ISDS;datová schránka;
+StartupNotify=true
