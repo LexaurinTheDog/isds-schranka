@@ -243,9 +243,10 @@ pub fn parse(zfo: &[u8]) -> R<Parsed> {
     Ok(p)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+/// Nepodepsané ZFO pro testy a předváděcí videa (stejná struktura CMS jako skutečné ZFO).
+#[cfg(any(test, feature = "demo"))]
+pub mod fake {
+    use super::SIGNED_DATA_OID;
 
     fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut v = vec![tag];
@@ -271,6 +272,13 @@ pub(crate) mod tests {
         let sd = tlv(0x30, &[tlv(0x02, &[1]), tlv(0x31, &[]), encap].concat());
         tlv(0x30, &[tlv(0x06, &SIGNED_DATA_OID), tlv(0xa0, &sd)].concat())
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    use super::fake::fake_zfo;
 
     #[test]
     fn parses_delivery_info() {
