@@ -399,7 +399,7 @@ fn main() -> ExitCode {
         let Some(a) = w.upgrade() else { return };
         match profiles().and_then(|d| delete_profile(&state_dir(), d, &name, &Store::Keyring)) {
             Ok(()) => a.set_status(format!("Profil „{name}“ i jeho údaje jsou smazány.").into()),
-            Err(e) => a.set_error(format!("Smazání selhalo: {e}").into()),
+            Err(e) => a.set_error(format!("Smazání selhalo: {e:?}").into()),
         }
         refresh_profiles(&a);
     });
@@ -443,7 +443,7 @@ fn main() -> ExitCode {
                     "box_name": acc.box_name,
                 });
                 save_profile(&state_dir(), data, &name, p, false, &Store::Keyring, (&username, &secret))
-                    .map_err(|e| format!("Přihlášení je v pořádku, ale uložení selhalo: {e}"))?;
+                    .map_err(|e| format!("Přihlášení je v pořádku, ale uložení selhalo: {e:?}"))?;
                 Ok((session, format!("{} ({})", acc.box_name, acc.box_id)))
             },
             {
@@ -1167,7 +1167,7 @@ mod live_prod {
                         println!("  {} {} [{}]", f.id, f.name, ops::type_label(&f.db_type));
                     }
                 }
-                Err(e) => println!("hledání „{q}“ selhalo: {e}"),
+                Err(e) => println!("hledání „{q}“ selhalo: {e:?}"),
             }
         }
 
