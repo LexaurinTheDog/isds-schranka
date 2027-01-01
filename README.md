@@ -33,7 +33,7 @@ cd isds-schranka
 cargo run --release
 ```
 Sestavenou aplikaci spustíte přímo:
-- macOS: `open "Datové schránky.app"` nebo dvojklikem,
+- macOS: rozbalte `isds-schranka-<target>.app.zip` a spusťte `isds-schranka.app` dvojklikem,
 - Windows: `isds-schranka.exe`,
 - Linux: `./isds-schranka`.
 
