@@ -26,5 +26,29 @@ cargo build --release
 ```
 Na Linuxu jsou potřeba balíčky `libdbus-1-dev libfontconfig1-dev libxkbcommon-dev pkg-config`.
 
+## Spuštění
+Ze zdrojových kódů (potřebujete Rust):
+```
+cd isds-schranka
+cargo run --release
+```
+Sestavenou aplikaci spustíte přímo:
+- macOS: rozbalte `isds-schranka-<target>.app.zip` a spusťte `isds-schranka.app` dvojklikem,
+- Windows: `isds-schranka.exe`,
+- Linux: `./isds-schranka`.
+
+## Otevření souboru ZFO
+Soubor ZFO (datovou zprávu nebo doručenku) otevřete i bez přihlášení:
+1. Na úvodní stránce klikněte na „Otevřít soubor ZFO…“. Po přihlášení je v otevřené schránce vedle karet Doručené, Odeslané a Nová zpráva tlačítko „Otevřít ZFO…“. Dělá totéž, jen se z otevřeného souboru tlačítkem Zpět vrátíte do schránky. Po přihlášení navíc můžete zprávu otevřenou ze souboru přeposlat.
+2. Vyberte soubor `.zfo`.
+3. Datová zpráva se zobrazí jako detail s přílohami, které lze prohlížet a ukládat. Doručenka se zobrazí jako PDF v náhledu a lze ji uložit.
+4. U datové zprávy je v řádku „Doručenka“ tlačítko Náhled a „Uložit PDF…“. Bez dalšího souboru ukáže čas dodání a doručení z obálky zprávy. Úplnou doručenku včetně průběhu doručení přidáte tlačítkem „Načíst doručenku ZFO…“. Aplikace zkontroluje, že doručenka patří ke stejné zprávě.
+
+Přílohu typu ZFO uvnitř zprávy otevřete kliknutím na její název. Ve Windows a Linuxu lze soubor předat i při spuštění:
+```
+isds-schranka cesta/k/zprave.zfo
+```
+Na macOS otevření dvojklikem na soubor zatím nefunguje. Aplikace neověřuje podpis ZFO, jen zobrazí obsah.
+
 ## Autor
 JUDr. Vojtěch Říha, Ph.D., RIHA legal advokátní kancelář s.r.o. Licence MIT.

@@ -6,7 +6,7 @@ use krilla::color::rgb;
 use krilla::geom::{PathBuilder, Point, Rect};
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, FillRule};
+use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke};
 use krilla::surface::Surface;
 use krilla::text::{Font, TextDirection};
 use krilla::Document;
@@ -100,6 +100,35 @@ fn rect(s: &mut Surface, x: f32, y: f32, w: f32, h: f32, c: (u8, u8, u8)) {
         fill(s, c);
         s.draw_path(&p);
     }
+}
+
+/// Značka ISDS: žlutá obálka s chlopní (obrys, ne vyplněný obdélník), jako v hlavičce mojedatovaschranka.cz.
+fn envelope(s: &mut Surface, x: f32, y: f32) {
+    let (w, h) = (22.0, 15.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y);
+    pb.line_to(x + w, y);
+    pb.line_to(x + w, y + h);
+    pb.line_to(x, y + h);
+    pb.close();
+    pb.move_to(x, y + 0.6);
+    pb.line_to(x + w / 2.0, y + h * 0.58);
+    pb.line_to(x + w, y + 0.6);
+    pb.move_to(x, y + h);
+    pb.line_to(x + w * 0.38, y + h * 0.42);
+    pb.move_to(x + w, y + h);
+    pb.line_to(x + w * 0.62, y + h * 0.42);
+    let Some(path) = pb.finish() else { return };
+    s.set_fill(None);
+    s.set_stroke(Some(Stroke {
+        paint: rgb::Color::new(GOLD.0, GOLD.1, GOLD.2).into(),
+        width: 1.8,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }));
+    s.draw_path(&path);
+    s.set_stroke(None);
 }
 
 /// 2027-01-01T13:04:10.5+01:00 → 01. 01. 2027 13:04:10 (čas tak, jak ho uvádí ISDS)
@@ -314,8 +343,7 @@ pub fn render(d: &Parsed, received: bool) -> Result<Vec<u8>, String> {
         // hlavička
         rect(&mut s, 0.0, 0.0, W, BANNER, BLUE);
         rect(&mut s, 0.0, BANNER, W, 3.5, GOLD);
-        rect(&mut s, MX, 13.5, 22.0, 15.0, GOLD);
-        rect(&mut s, MX + 2.0, 15.5, 18.0, 11.0, BLUE);
+        envelope(&mut s, MX, 13.5);
         let t = |s: &mut Surface, x: f32, y: f32, txt: &str, size: f32, bold: bool, c: (u8, u8, u8)| {
             fill(s, c);
             let font = if bold { fonts.bold.clone() } else { fonts.regular.clone() };
@@ -405,5 +433,15 @@ mod tests {
     fn time_format() {
         assert_eq!(format_time("2027-01-01T13:04:10.5+01:00"), "01. 01. 2027 13:04:10");
         assert_eq!(format_time(""), "—");
+    }
+}
+
+#[cfg(test)]
+mod offline_tests {
+    #[test]
+    fn renders_from_message_envelope() {
+        let m = crate::zfo::Parsed { dm_id: "1".into(), subject: "Věc".into(), delivery_time: "2026-01-01T10:00:00".into(), ..Default::default() };
+        let pdf = super::render(&m, true).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
     }
 }

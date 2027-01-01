@@ -4,6 +4,7 @@ import { Button, LineEdit, ComboBox, CheckBox, ScrollView, ListView, VerticalBox
 
 export struct ProfileItem { name: string, detail: string }
 export struct MessageRow { id: string, when: string, party: string, subject: string, status: string }
+export struct BoxRow { id: string, name: string, detail: string, origin: string, warn: string }
 export struct FileRow { name: string, size: string, ext: string, badge: color, previewable: bool }
 
 component Heading inherits Text { font-size: 20px; font-weight: 700; wrap: word-wrap; }
@@ -62,6 +63,10 @@ export component SchrankaApp inherits Window {
     in property <string> d-meta;
     in property <[FileRow]> d-files;
     in property <bool> d-received;
+    // detail otevřený ze souboru ZFO (bez přihlášení): bez doručenky a ZFO z ISDS
+    in property <bool> d-offline;
+    in-out property <int> d-back: 2;
+    in property <bool> logged-in;
     // náhled (stránky jako obrázky, nebo text)
     in property <string> p-name;
     in property <string> p-note;
@@ -71,6 +76,10 @@ export component SchrankaApp inherits Window {
     // nová zpráva
     in-out property <string> n-recipient;
     in-out property <string> n-recipient-name;
+    in-out property <string> n-query;
+    in-out property <int> n-scope: 0;          // 0 vše, 1 PO, 2 FO, 3 OVM, 4 PFO
+    in property <[BoxRow]> n-results;
+    in property <string> n-search-note;
     in-out property <string> n-subject;
     in-out property <string> n-to-hands;
     in-out property <bool> n-personal;
@@ -95,7 +104,11 @@ export component SchrankaApp inherits Window {
     callback preview-file(int);
     callback save-preview();
     callback forward();
-    callback lookup-recipient();
+    callback open-zfo();
+    callback load-delivery-zfo();
+    callback query-changed(string);
+    callback search-isds();
+    callback pick-box(int);
     callback add-files();
     callback remove-file(int);
     callback review-send();
@@ -131,6 +144,7 @@ export component SchrankaApp inherits Window {
             HorizontalBox {
                 padding: 0;
                 Button { text: "Přidat schránku…"; enabled: !busy; clicked => { add-profile(); } }
+                Button { text: "Otevřít soubor ZFO…"; enabled: !busy; clicked => { open-zfo(); } }
                 if busy: Button { text: "Zrušit"; clicked => { cancel(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "O aplikaci"; clicked => { page = 5; } }
@@ -177,6 +191,7 @@ export component SchrankaApp inherits Window {
                 Button { text: "Doručené"; primary: tab == 0; clicked => { tab = 0; } }
                 Button { text: "Odeslané"; primary: tab == 1; clicked => { tab = 1; if (sent.length == 0) { load-sent(); } } }
                 Button { text: "Nová zpráva"; primary: tab == 2; clicked => { tab = 2; } }
+                Button { text: "Otevřít ZFO…"; enabled: !busy; clicked => { open-zfo(); } }
                 Rectangle { horizontal-stretch: 1; }
                 if tab == 0 && inbox-confirmed: Button { text: "Obnovit"; enabled: !busy; clicked => { load-inbox(); } }
                 if tab == 1: Button { text: "Obnovit"; enabled: !busy; clicked => { load-sent(); } }
@@ -225,11 +240,53 @@ export component SchrankaApp inherits Window {
                 padding: 0;
                 HorizontalBox {
                     padding: 0;
-                    Field { text: "ID schránky adresáta"; }
-                    LineEdit { text <=> n-recipient; enabled: !busy; edited => { n-recipient-name = ""; } }
-                    Button { text: "Vyhledat"; enabled: !busy && n-recipient != ""; clicked => { lookup-recipient(); } }
+                    Field { text: "Adresát"; }
+                    LineEdit {
+                        text <=> n-query;
+                        placeholder-text: "Název soudu, úřadu, firmy, IČO nebo ID schránky…";
+                        enabled: !busy;
+                        edited(t) => { query-changed(t); }
+                        accepted => { search-isds(); }
+                    }
+                    ComboBox {
+                        model: ["Vše", "Firmy (PO)", "Osoby (FO)", "Úřady (OVM)", "Podnikatelé (PFO)"];
+                        current-index <=> n-scope;
+                        enabled: !busy;
+                    }
+                    Button { text: "Hledat v ISDS"; enabled: !busy && n-query != ""; clicked => { search-isds(); } }
                 }
-                if n-recipient-name != "": Note { text: n-recipient-name; }
+                if n-recipient != "": HorizontalBox {
+                    padding: 0;
+                    Field { text: ""; }
+                    Text {
+                        text: "Vybráno: " + (n-recipient-name == "" ? "ID " + n-recipient + " (neověřeno vyhledáním)" : n-recipient-name + " · ID " + n-recipient);
+                        color: #2e7d32; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                }
+                if n-search-note != "": Note { text: n-search-note; }
+                if n-results.length > 0: Rectangle {
+                    height: min(n-results.length * 48px + 4px, 196px);
+                    border-width: 1px; border-color: #c8ced6; border-radius: 4px;
+                    ListView {
+                        for b[i] in n-results: TouchArea {
+                            height: 48px;
+                            mouse-cursor: pointer;
+                            clicked => { pick-box(i); }
+                            Rectangle { background: parent.has-hover ? #eef3fb : transparent; }
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: b.name; font-weight: 600; overflow: elide; }
+                                    Text { text: b.detail; color: #555; overflow: elide; font-size: 12px; }
+                                }
+                                if b.warn != "": Text { text: b.warn; color: #b00020; vertical-alignment: center; font-size: 12px; }
+                                Text { text: b.origin; color: #888; vertical-alignment: center; font-size: 12px; }
+                            }
+                        }
+                    }
+                }
                 HorizontalBox { padding: 0; Field { text: "Věc"; } LineEdit { text <=> n-subject; enabled: !busy; } }
                 HorizontalBox { padding: 0; Field { text: "K rukám (nepovinné)"; } LineEdit { text <=> n-to-hands; enabled: !busy; } }
                 CheckBox { text: "Do vlastních rukou"; checked <=> n-personal; enabled: !busy; }
@@ -289,8 +346,8 @@ export component SchrankaApp inherits Window {
             if error != "": Error { text: error; }
             HorizontalBox {
                 padding: 0;
-                Button { text: "Zpět"; enabled: !busy; clicked => { page = 2; } }
-                Button { text: "Přeposlat…"; enabled: !busy && d-files.length > 0; clicked => { forward(); } }
+                Button { text: "Zpět"; enabled: !busy; clicked => { page = d-back; } }
+                Button { text: "Přeposlat…"; enabled: !busy && logged-in && d-files.length > 0; clicked => { forward(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "Uložit přílohy…"; primary: true; enabled: !busy && d-files.length > 0; clicked => { save-files(); } }
                 Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-zfo(); } }
@@ -299,8 +356,9 @@ export component SchrankaApp inherits Window {
                 padding: 0;
                 Text { text: "Doručenka:"; vertical-alignment: center; color: #555; }
                 Button { text: "Náhled"; enabled: !busy; clicked => { preview-delivery(); } }
-                Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-delivery-info(); } }
+                if !d-offline: Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-delivery-info(); } }
                 Button { text: "Uložit PDF…"; enabled: !busy; clicked => { save-delivery-pdf(); } }
+                if d-offline: Button { text: "Načíst doručenku ZFO…"; enabled: !busy; clicked => { load-delivery-zfo(); } }
                 Rectangle { horizontal-stretch: 1; }
             }
         }

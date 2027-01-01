@@ -189,6 +189,7 @@ pub fn signed_delivery_info(s: &Session, dm_id: &str) -> Result<Vec<u8>, VerifyE
 }
 
 /// Název a typ schránky podle ID (FindDataBox vyžaduje typ, zkouší se postupně).
+#[allow(dead_code)]
 pub fn find_box(s: &Session, box_id: &str) -> Result<Option<(String, String)>, VerifyError> {
     let id = valid_box_id(box_id).ok_or_else(|| VerifyError::Unavailable("ID schránky má 7 znaků (a–z, 0–9).".into()))?;
     let mut no_pdz = None;
@@ -221,6 +222,112 @@ pub fn find_box(s: &Session, box_id: &str) -> Result<Option<(String, String)>, V
     Ok(no_pdz.map(|ty| {
         ("Schránka existuje, ale ISDS hlásí, že do ní od vás nelze poslat poštovní datovou zprávu (kód 0009). Odeslání sem neprojde.".to_string(), ty.to_string())
     }))
+}
+
+/// Nalezená schránka (ISDSSearch3).
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub id: String,
+    pub name: String,
+    pub ico: String,
+    pub address: String,
+    pub db_type: String,
+    #[allow(dead_code)]
+    pub ovm: bool,
+    pub send_options: String,
+}
+
+/// Druh hledání podle zadaného textu (jako lawoss liveSearchQuery): ID schránky, IČO, nebo volný text.
+pub fn search_type(text: &str) -> &'static str {
+    let t = text.trim();
+    if t.len() == 7 && t.chars().all(|c| c.is_ascii_alphanumeric()) && t.chars().any(|c| c.is_ascii_alphabetic()) {
+        "DBID"
+    } else if (2..=8).contains(&t.len()) && t.chars().all(|c| c.is_ascii_digit()) {
+        "ICO"
+    } else {
+        "GENERAL"
+    }
+}
+
+pub const SEARCH_PAGE: u32 = 50;
+
+/// Plnotextové hledání v seznamu datových schránek (ISDSSearch3, služba /DS/df). Nic se nedoručuje ani neodesílá.
+/// Vrací výsledky, celkový počet a zda jde o poslední stránku.
+pub fn search_boxes(s: &Session, text: &str, scope: &str, page: u32) -> Result<(Vec<Found>, u64, bool), VerifyError> {
+    let q = text.trim();
+    let len = q.chars().count();
+    if !(2..=200).contains(&len) {
+        return Err(VerifyError::Unavailable("Zadejte 2 až 200 znaků: název, IČO nebo ID schránky.".into()));
+    }
+    let scope = if ["ALL", "OVM", "PO", "PFO", "FO"].contains(&scope) { scope } else { "ALL" };
+    let ty = search_type(q);
+    let q = if ty == "DBID" { q.to_lowercase() } else { q.to_string() };
+    let body = format!(
+        "{}{}{}{}{}{}",
+        el("searchText", &q),
+        el("searchType", ty),
+        el("searchScope", scope),
+        el("page", &page.to_string()),
+        el("pageSize", &SEARCH_PAGE.to_string()),
+        el("highlighting", "false")
+    );
+    // 0002 nic nenalezeno, 0003 příliš mnoho výsledků (upřesnit dotaz)
+    let (xml, code) = s.call("/DS/df", "ISDSSearch3", &body, MAX_LIST, &["0000", "0002", "0003"])?;
+    if code != "0000" {
+        return Ok((vec![], 0, true));
+    }
+    let doc = parse(&xml)?;
+    let results: Vec<Found> = doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "dbResult")
+        .map(|r| {
+            let db_type = text_of(r, "dbType");
+            Found {
+                id: text_of(r, "dbID"),
+                name: text_of(r, "dbName"),
+                ico: text_of(r, "dbICO"),
+                address: text_of(r, "dbAddress"),
+                ovm: !text_of(r, "dbIdOVM").is_empty() || db_type.starts_with("OVM") || text_of(r, "dbEffectiveOVM") == "true",
+                db_type,
+                send_options: text_of(r, "dbSendOptions"),
+            }
+        })
+        .filter(|f| valid_box_id(&f.id).is_some())
+        .collect();
+    let total = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "totalCount")
+        .and_then(|n| n.text())
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(results.len() as u64);
+    let last = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "lastPage")
+        .and_then(|n| n.text())
+        .map(|t| t.trim() != "false")
+        .unwrap_or(true)
+        // ISDS může hlásit lastPage i u první stránky z mnoha; rozhoduje celkový počet
+        && (u64::from(page) + 1) * u64::from(SEARCH_PAGE) >= total;
+    Ok((results, total, last))
+}
+
+fn text_of(n: Node, name: &str) -> String {
+    n.children()
+        .find(|c| c.is_element() && c.tag_name().name() == name)
+        .and_then(|c| c.text())
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Popis typu schránky pro uživatele.
+pub fn type_label(t: &str) -> &'static str {
+    match t.split('_').next().unwrap_or("") {
+        "OVM" => "úřad (OVM)",
+        "PO" => "právnická osoba",
+        "PFO" => "podnikající fyzická osoba",
+        "FO" => "fyzická osoba",
+        _ => "",
+    }
 }
 
 pub struct Outgoing {
@@ -366,6 +473,15 @@ mod tests {
         assert!(x.contains("dmFileMetaType=\"main\" dmFileDescr=\"podání.pdf\""));
         assert!(x.contains("dmMimeType=\"application/octet-stream\" dmFileMetaType=\"enclosure\" dmFileDescr=\"plna&quot;moc.pdf\""));
         assert!(create_message_xml(&Outgoing { files: vec![], ..m }).is_err());
+    }
+
+    #[test]
+    fn search_types() {
+        assert_eq!(search_type("cfiuk4i"), "DBID");
+        assert_eq!(search_type("21006601"), "ICO");
+        assert_eq!(search_type("1234567"), "ICO");
+        assert_eq!(search_type("Obvodní soud Praha 5"), "GENERAL");
+        assert_eq!(type_label("PFO_ADVOK"), "podnikající fyzická osoba");
     }
 
     #[test]
