@@ -1142,4 +1142,59 @@ mod live_prod {
         }
         println!("testovací náhledy: {}", out.display());
     }
+
+    /// Jen čtení: hledání v ISDS a otevření ZFO ze souboru. Nevypisuje obsah zpráv.
+    /// ISDS_LIVE_PROFILE=<profil> cargo test live_prod::search_and_zfo -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn search_and_zfo() {
+        let name = std::env::var("ISDS_LIVE_PROFILE").expect("ISDS_LIVE_PROFILE");
+        let data = profiles().unwrap();
+        let p = data["profiles"][&name].clone();
+        assert_eq!(p["method"], "password", "test je jen pro heslo");
+        let key = format!("{name}:{}", p["revision"].as_str().unwrap());
+        let user = Store::get(&format!("{key}:username")).unwrap();
+        let secret = Store::get(&format!("{key}:secret")).unwrap();
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        st.lock().unwrap().session = Some(Arc::new(Session::password(&user, &secret, p["environment"] == "test")));
+        let ses = session(&st).unwrap();
+
+        for (q, scope) in [("cfiuk4i", "ALL"), ("21006601", "ALL"), ("Obvodní soud Praha 5", "OVM"), ("Říha", "PFO")] {
+            match ops::search_boxes(&ses, q, scope, 0) {
+                Ok((r, total, last)) => {
+                    println!("hledání „{q}“ ({scope}, {}): {} výsledků z {total}, poslední stránka {last}", ops::search_type(q), r.len());
+                    for f in r.iter().take(3) {
+                        println!("  {} {} [{}]", f.id, f.name, ops::type_label(&f.db_type));
+                    }
+                }
+                Err(e) => println!("hledání „{q}“ selhalo: {e}"),
+            }
+        }
+
+        let sent = ops::list(&ses, false, 1).unwrap();
+        let m = sent.first().expect("žádná odeslaná zpráva");
+        let dir = std::env::temp_dir().join("isds-schranka-zfo-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dz = dir.join(format!("DZ_{}.zfo", m.dm_id));
+        let dd = dir.join(format!("DD_{}.zfo", m.dm_id));
+        std::fs::write(&dz, ops::signed_zfo(&ses, &m.dm_id, false).unwrap()).unwrap();
+        std::fs::write(&dd, ops::signed_delivery_info(&ses, &m.dm_id).unwrap()).unwrap();
+
+        let msg = zfo::parse(&read_limited(&dz).unwrap()).unwrap();
+        assert!(!msg.delivery_info);
+        println!("zpráva ze souboru {}: {} příloh, náhled u {}", msg.dm_id, msg.files.len(),
+            msg.files.iter().filter(|f| preview::render(&f.name, &f.mime, &f.content).is_ok()).count());
+        let rcpt = zfo::parse(&read_limited(&dd).unwrap()).unwrap();
+        assert!(rcpt.delivery_info && rcpt.dm_id == msg.dm_id);
+        st.lock().unwrap().offline = Some((msg.clone(), None));
+        let a = offline_delivery_pdf(&st).unwrap().unwrap();
+        println!("doručenka z obálky zprávy: PDF {} B, {} stran", a.len(), preview::pdf_pages(&a, "").unwrap().pages.len());
+        st.lock().unwrap().offline = Some((msg, Some(rcpt.clone())));
+        let b = offline_delivery_pdf(&st).unwrap().unwrap();
+        println!("doručenka s načteným DD ZFO: PDF {} B, {} stran, {} událostí", b.len(), preview::pdf_pages(&b, "").unwrap().pages.len(), rcpt.events.len());
+        let c = receipt::render(&rcpt, true).unwrap();
+        println!("samotná doručenka ZFO otevřená jako soubor: PDF {} B", c.len());
+        std::fs::remove_dir_all(&dir).unwrap();
+        println!("hotovo, dočasné soubory smazány");
+    }
 }
