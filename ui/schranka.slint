@@ -4,11 +4,28 @@ import { Button, LineEdit, ComboBox, CheckBox, ScrollView, ListView, VerticalBox
 
 export struct ProfileItem { name: string, detail: string }
 export struct MessageRow { id: string, when: string, party: string, subject: string, status: string }
-export struct FileRow { name: string, size: string }
+export struct FileRow { name: string, size: string, ext: string, badge: color, previewable: bool }
 
 component Heading inherits Text { font-size: 20px; font-weight: 700; wrap: word-wrap; }
 component Note inherits Text { wrap: word-wrap; color: #555; }
 component Error inherits Text { wrap: word-wrap; color: #b00020; }
+// Ikona souboru: barevný štítek s příponou (PDF červeně, dokumenty modře, obrázky fialově).
+component FileIcon inherits Rectangle {
+    in property <string> ext;
+    in property <color> tint;
+    width: 38px; height: 46px;
+    border-radius: 3px;
+    background: #ffffff;
+    border-width: 1px;
+    border-color: #c8ced6;
+    Rectangle { x: parent.width - 11px; y: 0; width: 11px; height: 11px; background: #e6e9ee; }
+    Rectangle {
+        x: 0; y: parent.height - 18px; width: parent.width; height: 14px;
+        background: tint;
+        Text { text: ext; color: white; font-size: 9px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; width: parent.width; }
+    }
+}
+
 component Field inherits Text { vertical-alignment: center; min-width: 130px; max-width: 130px; }
 
 export component SchrankaApp inherits Window {
@@ -45,6 +62,12 @@ export component SchrankaApp inherits Window {
     in property <string> d-meta;
     in property <[FileRow]> d-files;
     in property <bool> d-received;
+    // náhled (stránky jako obrázky, nebo text)
+    in property <string> p-name;
+    in property <string> p-note;
+    in property <[image]> p-pages;
+    in property <string> p-text;
+    in-out property <int> p-back: 3;
     // nová zpráva
     in-out property <string> n-recipient;
     in-out property <string> n-recipient-name;
@@ -67,6 +90,11 @@ export component SchrankaApp inherits Window {
     callback save-files();
     callback save-zfo();
     callback save-delivery-info();
+    callback save-delivery-pdf();
+    callback preview-delivery();
+    callback preview-file(int);
+    callback save-preview();
+    callback forward();
     callback lookup-recipient();
     callback add-files();
     callback remove-file(int);
@@ -235,15 +263,25 @@ export component SchrankaApp inherits Window {
         if page == 3: VerticalBox {
             Heading { text: d-subject; }
             Note { text: d-meta; }
-            Text { text: d-received ? "Přílohy" : "Přílohy odeslané zprávy jsou obsažené v podepsané zprávě ZFO."; font-weight: 600; wrap: word-wrap; }
+            Text { text: d-files.length == 0 ? "Zpráva nemá žádné přílohy." : "Přílohy – kliknutím na název zobrazíte náhled"; font-weight: 600; wrap: word-wrap; }
             ScrollView {
                 VerticalLayout {
                     alignment: start;
-                    spacing: 4px;
-                    for f in d-files: HorizontalLayout {
-                        spacing: 10px;
-                        Text { text: f.name; overflow: elide; horizontal-stretch: 1; }
-                        Text { text: f.size; color: #555; }
+                    spacing: 6px;
+                    for f[i] in d-files: TouchArea {
+                        height: 50px;
+                        mouse-cursor: f.previewable ? pointer : default;
+                        clicked => { preview-file(i); }
+                        Rectangle { background: parent.has-hover ? #eef3fb : transparent; border-radius: 4px; }
+                        HorizontalLayout {
+                            padding: 2px; spacing: 10px;
+                            FileIcon { ext: f.ext; tint: f.badge; }
+                            Text {
+                                text: f.name; overflow: elide; horizontal-stretch: 1; vertical-alignment: center;
+                                color: f.previewable ? #2362a2 : #222222;
+                            }
+                            Text { text: f.size; color: #555; vertical-alignment: center; }
+                        }
                     }
                 }
             }
@@ -252,11 +290,54 @@ export component SchrankaApp inherits Window {
             HorizontalBox {
                 padding: 0;
                 Button { text: "Zpět"; enabled: !busy; clicked => { page = 2; } }
+                Button { text: "Přeposlat…"; enabled: !busy && d-files.length > 0; clicked => { forward(); } }
                 Rectangle { horizontal-stretch: 1; }
-                if d-received: Button { text: "Uložit přílohy…"; primary: true; enabled: !busy && d-files.length > 0; clicked => { save-files(); } }
-                if !d-received: Button { text: "Uložit doručenku…"; enabled: !busy; clicked => { save-delivery-info(); } }
+                Button { text: "Uložit přílohy…"; primary: true; enabled: !busy && d-files.length > 0; clicked => { save-files(); } }
                 Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-zfo(); } }
             }
+            HorizontalBox {
+                padding: 0;
+                Text { text: "Doručenka:"; vertical-alignment: center; color: #555; }
+                Button { text: "Náhled"; enabled: !busy; clicked => { preview-delivery(); } }
+                Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-delivery-info(); } }
+                Button { text: "Uložit PDF…"; enabled: !busy; clicked => { save-delivery-pdf(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // ---------- 6 náhled souboru ----------
+        if page == 6: VerticalBox {
+            HorizontalBox {
+                padding: 0;
+                Text { text: p-name; font-size: 16px; font-weight: 700; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                Button { text: "Uložit…"; enabled: !busy; clicked => { save-preview(); } }
+                Button { text: "Zpět"; clicked => { page = p-back; } }
+            }
+            if p-note != "": Note { text: p-note; }
+            if p-pages.length > 0: ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    padding: 6px;
+                    for img in p-pages: Rectangle {
+                        background: #ffffff;
+                        border-width: 1px;
+                        border-color: #c8ced6;
+                        height: self.width * img.height / max(1, img.width);
+                        Image { source: img; width: parent.width; height: parent.height; image-fit: contain; }
+                    }
+                }
+            }
+            if p-pages.length == 0 && p-text != "": ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    padding: 8px;
+                    Text { text: p-text; wrap: word-wrap; }
+                }
+            }
+            if p-pages.length == 0 && p-text == "": Rectangle { vertical-stretch: 1; }
+            if status != "": Note { text: status; }
+            if error != "": Error { text: error; }
         }
 
         // ---------- 4 potvrzení odeslání ----------

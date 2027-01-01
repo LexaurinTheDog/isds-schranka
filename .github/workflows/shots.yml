@@ -1,0 +1,24 @@
+name: shots
+on: [workflow_dispatch]
+permissions: { contents: read }
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: cargo build --bin isds-schranka
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory shots, state | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          foreach ($pg in 3,6,22) {
+            $env:ISDS_SCHRANKA_DIR = "$PWD\state"; $env:ISDS_SCHRANKA_DEBUG_PAGE = "$pg"
+            $p = Start-Process target\debug\isds-schranka.exe -PassThru
+            Start-Sleep 8
+            $bmp = New-Object System.Drawing.Bitmap 1280, 800
+            $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+            $bmp.Save("shots\win-$pg.png"); Stop-Process $p
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: shots-windows, path: shots }
