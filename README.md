@@ -4,7 +4,7 @@ Samostatná desktopová aplikace pro datové schránky (ISDS) pro macOS, Windows
 Nemá žádný server pro AI agenty a s agenty není nijak propojená.
 
 ## Ke stažení
-Hotové aplikace pro macOS, Windows a Linux a přehled změn najdete v [poznámkách k vydání 0.2.0](https://github.com/LexaurinTheDog/isds-schranka/releases/tag/v0.2.0).
+Hotové aplikace pro macOS, Windows a Linux a přehled změn najdete v [poznámkách k vydání](https://github.com/LexaurinTheDog/isds-schranka/releases/latest).
 
 ## Představení
 Celé představení (3 minuty, MP4): [predstaveni.mp4](docs/video/predstaveni.mp4). Videa ukazují skutečnou aplikaci s ukázkovými daty; žádné skutečné schránky ani zprávy.

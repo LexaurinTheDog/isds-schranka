@@ -1,6 +1,6 @@
 [package]
 name = "isds-schranka"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Samostatná aplikace pro datové schránky (ISDS), bez propojení s AI agenty"
 license = "MIT"
