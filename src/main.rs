@@ -13,6 +13,9 @@ mod profile;
 #[allow(dead_code)]
 mod verify;
 mod ops;
+mod preview;
+mod receipt;
+mod zfo;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +39,10 @@ struct State {
     session: Option<Arc<Session>>,
     cancel: Arc<AtomicBool>,
     detail: Option<(String, bool, Vec<Attachment>)>,
+    /// podepsaná zpráva otevřeného detailu (ID, ZFO), stahuje se jen jednou
+    zfo: Option<(String, Vec<u8>)>,
+    /// zobrazený soubor (název, obsah) pro „Uložit…“ v náhledu
+    preview: Option<(String, Vec<u8>)>,
     outgoing: Vec<Attachment>,
 }
 
@@ -152,9 +159,59 @@ fn rows(list: &[Envelope], received: bool) -> ModelRc<MessageRow> {
 }
 
 fn file_rows(files: &[Attachment]) -> ModelRc<FileRow> {
-    let v: Vec<FileRow> =
-        files.iter().map(|f| FileRow { name: f.name.as_str().into(), size: size(f.content.len()).into() }).collect();
+    let v: Vec<FileRow> = files
+        .iter()
+        .map(|f| {
+            let (ext, rgb) = preview::badge(&f.name);
+            FileRow {
+                name: f.name.as_str().into(),
+                size: size(f.content.len()).into(),
+                ext: ext.into(),
+                badge: slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
+                previewable: preview::kind(&f.name, &f.mime) != preview::Kind::None,
+            }
+        })
+        .collect();
     ModelRc::new(VecModel::from(v))
+}
+
+/// Podepsaná zpráva otevřeného detailu; stáhne se nejvýš jednou.
+fn signed(st: &Shared, id: &str, received: bool) -> Result<Vec<u8>, String> {
+    if let Some((cid, d)) = st.lock().unwrap().zfo.as_ref() {
+        if cid == id {
+            return Ok(d.clone());
+        }
+    }
+    let d = ops::signed_zfo(&*session(st)?, id, received).map_err(err_text)?;
+    st.lock().unwrap().zfo = Some((id.to_string(), d.clone()));
+    Ok(d)
+}
+
+/// Čitelný opis doručenky v PDF z podepsané doručenky ZFO, doplněný o seznam písemností zprávy.
+fn delivery_pdf(st: &Shared, id: &str, received: bool, files: &[Attachment]) -> Result<Vec<u8>, String> {
+    let dd = ops::signed_delivery_info(&*session(st)?, id).map_err(err_text)?;
+    let parsed = zfo::parse(&dd)?;
+    if !parsed.delivery_info {
+        return Err("ISDS nevrátil doručenku.".into());
+    }
+    let msg = zfo::Parsed { files: files.to_vec(), ..Default::default() };
+    receipt::render(&receipt::merge(parsed, Some(&msg)), received)
+}
+
+/// Stránky náhledu jako obrázky Slintu (vytváří se ve vlákně okna).
+fn show_preview(a: &SchrankaApp, st: &Shared, name: &str, data: Vec<u8>, r: preview::Rendered, back: i32) {
+    let imgs: Vec<slint::Image> = r
+        .pages
+        .into_iter()
+        .map(|(w, h, px)| slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&px, w, h)))
+        .collect();
+    a.set_p_name(name.into());
+    a.set_p_note(r.note.into());
+    a.set_p_text(r.text.unwrap_or_default().into());
+    a.set_p_pages(ModelRc::new(VecModel::from(imgs)));
+    a.set_p_back(back);
+    st.lock().unwrap().preview = Some((name.to_string(), data));
+    a.set_page(6);
 }
 
 fn session(st: &Shared) -> Result<Arc<Session>, String> {
@@ -332,6 +389,8 @@ fn main() -> ExitCode {
         let mut g = s.lock().unwrap();
         g.session = None; // Drop odhlásí relaci Mobilního klíče
         g.detail = None;
+        g.zfo = None;
+        g.preview = None;
         g.outgoing.clear();
         drop(g);
         if let Some(a) = w.upgrade() {
@@ -395,14 +454,17 @@ fn main() -> ExitCode {
             move || {
                 if received {
                     let (env, files) = ops::download_received(&*session(&s2)?, &id).map_err(err_text)?;
-                    Ok((id, Some(env), files))
+                    Ok((id, Some(env), files, None))
                 } else {
-                    Ok((id, None, Vec::<Attachment>::new()))
+                    // Odeslaná zpráva: přílohy jsou jen v podepsané zprávě ZFO (nic se tím nedoručuje).
+                    let data = ops::signed_zfo(&*session(&s2)?, &id, false).map_err(err_text)?;
+                    let files = zfo::parse(&data)?.files;
+                    Ok((id, None, files, Some(data)))
                 }
             },
             {
                 let s = s.clone();
-                move |a: &SchrankaApp, (id, env, files): (String, Option<Envelope>, Vec<Attachment>)| {
+                move |a: &SchrankaApp, (id, env, files, signed): (String, Option<Envelope>, Vec<Attachment>, Option<Vec<u8>>)| {
                     let (subject, meta) = match (&env, &row) {
                         (Some(e), _) => (
                             e.subject.clone(),
@@ -420,7 +482,10 @@ fn main() -> ExitCode {
                     a.set_d_meta(meta.into());
                     a.set_d_files(file_rows(&files));
                     a.set_d_received(received);
-                    s.lock().unwrap().detail = Some((id, received, files));
+                    let mut g = s.lock().unwrap();
+                    g.zfo = signed.map(|d| (id.clone(), d));
+                    g.detail = Some((id, received, files));
+                    drop(g);
                     a.set_page(3);
                 }
             },
@@ -460,9 +525,7 @@ fn main() -> ExitCode {
                 &w,
                 "Stahuji podepsanou zprávu…",
                 move || {
-                    let sess = session(&s)?;
-                    let data = if delivery { ops::signed_delivery_info(&sess, &id) } else { ops::signed_zfo(&sess, &id, received) }
-                        .map_err(err_text)?;
+                    let data = if delivery { ops::signed_delivery_info(&*session(&s)?, &id).map_err(err_text)? } else { signed(&s, &id, received)? };
                     write_file(&path, &data)?;
                     Ok(path)
                 },
@@ -475,6 +538,113 @@ fn main() -> ExitCode {
             app.on_save_zfo(f);
         }
     }
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_preview_file(move |i| {
+        let Some(f) = s.lock().unwrap().detail.as_ref().and_then(|d| d.2.get(i as usize).cloned()) else { return };
+        if preview::kind(&f.name, &f.mime) == preview::Kind::None {
+            if let Some(a) = w.upgrade() {
+                a.set_error("Náhled tohoto formátu není k dispozici. Soubor uložte a otevřete v jiné aplikaci.".into());
+            }
+            return;
+        }
+        let s = s.clone();
+        work(
+            &w,
+            "Připravuji náhled…",
+            move || preview::render(&f.name, &f.mime, &f.content).map(|r| (f, r)),
+            move |a, (f, r)| show_preview(a, &s, &f.name, f.content, r, 3),
+        );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_preview_delivery(move || {
+        let Some((id, received, files)) = s.lock().unwrap().detail.clone() else { return };
+        let s2 = s.clone();
+        let s3 = s.clone();
+        work(
+            &w,
+            "Stahuji doručenku…",
+            move || {
+                let pdf = delivery_pdf(&s2, &id, received, &files)?;
+                let r = preview::pdf_pages(&pdf, "Čitelný opis doručenky. Právně relevantní je podepsaná doručenka ZFO. ")?;
+                Ok((format!("DD_{id}.pdf"), pdf, r))
+            },
+            move |a, (name, pdf, r)| show_preview(a, &s3, &name, pdf, r, 3),
+        );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_save_delivery_pdf(move || {
+        let Some((id, received, files)) = s.lock().unwrap().detail.clone() else { return };
+        let Some(path) = save_dialog(&format!("DD_{id}.pdf")) else { return };
+        let s = s.clone();
+        work(
+            &w,
+            "Vytvářím doručenku v PDF…",
+            move || {
+                write_file(&path, &delivery_pdf(&s, &id, received, &files)?)?;
+                Ok(path)
+            },
+            |a, p| a.set_status(format!("Uloženo: {}", p.display()).into()),
+        );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_save_preview(move || {
+        let Some(a) = w.upgrade() else { return };
+        let Some((name, data)) = s.lock().unwrap().preview.clone() else { return };
+        let Some(path) = save_dialog(&name) else { return };
+        match write_file(&path, &data) {
+            Ok(()) => a.set_status(format!("Uloženo: {}", path.display()).into()),
+            Err(e) => a.set_error(e.into()),
+        }
+    });
+
+    // Přeposlání: nová zpráva s předmětem „Fwd: …“, přílohami původní zprávy a původní podepsanou zprávou ZFO.
+    // Odeslání pak jde stejnou cestou jako každá jiná zpráva, tj. jen přes potvrzovací obrazovku.
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_forward(move || {
+        let Some((id, received, files)) = s.lock().unwrap().detail.clone() else { return };
+        let subject = w.upgrade().map(|a| a.get_d_subject().to_string()).unwrap_or_default();
+        let s2 = s.clone();
+        let s3 = s.clone();
+        work(
+            &w,
+            "Připravuji přeposlání…",
+            move || Ok(signed(&s2, &id, received).map(|z| (id, z)).ok()),
+            move |a, zfo| {
+                let mut g = s3.lock().unwrap();
+                g.outgoing = files.clone();
+                let note = match zfo {
+                    Some((id, data)) => {
+                        let prefix = if received { "DZ" } else { "ODZ" };
+                        g.outgoing.push(Attachment { name: format!("{prefix}_{id}.zfo"), mime: ops::mime_for("x.zfo").into(), content: data });
+                        "Přiloženy jsou dokumenty zprávy a původní podepsaná zpráva ZFO. Soubory můžete odebrat."
+                    }
+                    None => "Přiloženy jsou dokumenty zprávy. Původní podepsanou zprávu ZFO se nepodařilo stáhnout.",
+                };
+                a.set_n_files(file_rows(&g.outgoing));
+                drop(g);
+                let clean = subject.trim();
+                let lower = clean.to_lowercase();
+                let fwd = if ["fwd:", "fw:", "přeposláno:", "preposlano:"].iter().any(|p| lower.starts_with(p)) { clean.to_string() } else { format!("Fwd: {clean}") };
+                a.set_n_subject(fwd.chars().take(255).collect::<String>().into());
+                a.set_n_recipient(SharedString::new());
+                a.set_n_recipient_name(SharedString::new());
+                a.set_n_to_hands(SharedString::new());
+                a.set_n_personal(false);
+                a.set_tab(2);
+                a.set_page(2);
+                a.set_status(note.into());
+            },
+        );
+    });
 
     let w = weak.clone();
     let s = st.clone();
@@ -617,7 +787,9 @@ fn main() -> ExitCode {
         app.set_d_received(true);
         let files = vec![
             Attachment { name: "usneseni.pdf".into(), mime: String::new(), content: vec![0; 156_148] },
-            Attachment { name: "pouceni.pdf".into(), mime: String::new(), content: vec![0; 41_000] },
+            Attachment { name: "navrh-smlouvy.docx".into(), mime: String::new(), content: vec![0; 41_000] },
+            Attachment { name: "fotografie.jpg".into(), mime: String::new(), content: vec![0; 812_000] },
+            Attachment { name: "DZ_1820090001.zfo".into(), mime: String::new(), content: vec![0; 226_613] },
         ];
         app.set_d_files(file_rows(&files));
         app.set_n_recipient("xyz7890".into());
@@ -626,6 +798,20 @@ fn main() -> ExitCode {
         app.set_n_files(file_rows(&files));
         app.set_confirm_text("Z: Ukázková kancelář s.r.o. (abc1234)\nAdresát: xyz7890 – Obvodní soud pro Prahu 5, Praha 5 (typ OVM)\nVěc: Návrh na vydání platebního rozkazu\nDokumenty (2, celkem 192 kB):\n  • usneseni.pdf (152 kB)\n  • pouceni.pdf (40 kB)".into());
         match p {
+            6 => {
+                let mut d = zfo::Parsed { dm_id: "1820090001".into(), subject: "Usnesení – 12 C 345/2026".into(), status: 6, message_type: "V".into(), ..Default::default() };
+                d.sender = zfo::Party { name: "Obvodní soud pro Prahu 5".into(), box_id: "abc1234".into(), address: "Praha 5".into() };
+                d.recipient = zfo::Party { name: "Ukázková kancelář s.r.o.".into(), box_id: "def5678".into(), address: "Praha 1".into() };
+                d.delivery_time = "2026-12-30T09:41:00+01:00".into();
+                d.acceptance_time = "2026-12-30T10:02:13+01:00".into();
+                d.events = vec![("2026-12-30T09:41:00+01:00".into(), "EV5: Zpráva byla dodána.".into()), ("2026-12-30T10:02:13+01:00".into(), "EV4: Zpráva byla doručena přihlášením.".into())];
+                d.files = files[..2].to_vec();
+                if let Ok(pdf) = receipt::render(&d, true) {
+                    if let Ok(r) = preview::pdf_pages(&pdf, "Čitelný opis doručenky. Právně relevantní je podepsaná doručenka ZFO. ") {
+                        show_preview(&app, &st, "DD_1820090001.pdf", pdf, r, 3);
+                    }
+                }
+            }
             20..=22 => {
                 app.set_inbox_confirmed(true);
                 app.set_tab(p - 20);
@@ -643,5 +829,57 @@ fn main() -> ExitCode {
             eprintln!("Okno aplikace selhalo ({e}).");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod live_prod {
+    use super::*;
+
+    /// Ostrá schránka, jen nedoručující operace (odeslané zprávy, jejich ZFO a doručenky).
+    /// Vypisuje jen typy souborů, počty stran a velikosti. PNG ukládá jen u testovacího PDF a u opisu doručenky.
+    /// ISDS_LIVE_PROFILE=<profil> cargo test live_prod -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn preview_sent_messages() {
+        let name = std::env::var("ISDS_LIVE_PROFILE").expect("ISDS_LIVE_PROFILE");
+        let data = profiles().unwrap();
+        let p = data["profiles"][&name].clone();
+        assert_eq!(p["method"], "password", "test je jen pro heslo");
+        let key = format!("{name}:{}", p["revision"].as_str().unwrap());
+        let user = Store::get(&format!("{key}:username")).unwrap();
+        let secret = Store::get(&format!("{key}:secret")).unwrap();
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        st.lock().unwrap().session = Some(Arc::new(Session::password(&user, &secret, p["environment"] == "test")));
+        let out = std::env::temp_dir().join("isds-schranka-nahled-test");
+        std::fs::create_dir_all(&out).unwrap();
+        let sent = ops::list(&session(&st).unwrap(), false, 5).unwrap();
+        println!("odeslané: {} zpráv", sent.len());
+        for m in &sent {
+            let zfo_data = signed(&st, &m.dm_id, false).unwrap();
+            let files = zfo::parse(&zfo_data).unwrap().files;
+            for f in &files {
+                let k = preview::kind(&f.name, &f.mime);
+                let r = preview::render(&f.name, &f.mime, &f.content);
+                match &r {
+                    Ok(r) => println!("  zpráva {}: {:?} {} B → {} stran{}", m.dm_id, k, f.content.len(), r.pages.len(), if r.text.is_some() { " + text" } else { "" }),
+                    Err(e) => println!("  zpráva {}: {:?} {} B → bez náhledu: {e}", m.dm_id, k, f.content.len()),
+                }
+                if f.name == "test-isds-schranka.pdf" {
+                    if let Ok(r) = r {
+                        let (w, h, px) = &r.pages[0];
+                        let img = image::RgbaImage::from_raw(*w, *h, px.clone()).unwrap();
+                        img.save(out.join(format!("priloha_{}.png", m.dm_id))).unwrap();
+                    }
+                }
+            }
+            let pdf = delivery_pdf(&st, &m.dm_id, false, &files).unwrap();
+            let r = preview::pdf_pages(&pdf, "").unwrap();
+            println!("  doručenka {}: PDF {} B, {} stran", m.dm_id, pdf.len(), r.pages.len());
+            if files.iter().any(|f| f.name == "test-isds-schranka.pdf") {
+                std::fs::write(out.join(format!("DD_{}.pdf", m.dm_id)), &pdf).unwrap();
+            }
+        }
+        println!("testovací náhledy: {}", out.display());
     }
 }
