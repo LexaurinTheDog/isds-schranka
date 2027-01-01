@@ -26,5 +26,28 @@ cargo build --release
 ```
 Na Linuxu jsou potřeba balíčky `libdbus-1-dev libfontconfig1-dev libxkbcommon-dev pkg-config`.
 
+## Spuštění
+Ze zdrojových kódů (potřebujete Rust):
+```
+cd isds-schranka
+cargo run --release
+```
+Sestavenou aplikaci spustíte přímo:
+- macOS: `open "Datové schránky.app"` nebo dvojklikem,
+- Windows: `isds-schranka.exe`,
+- Linux: `./isds-schranka`.
+
+## Otevření souboru ZFO
+Soubor ZFO (datovou zprávu nebo doručenku) otevřete i bez přihlášení:
+1. Na úvodní stránce klikněte na „Otevřít soubor ZFO…“ (v otevřené schránce na „Otevřít ZFO…“).
+2. Vyberte soubor `.zfo`.
+3. Datová zpráva se zobrazí jako detail s přílohami, které lze prohlížet a ukládat. Doručenka se zobrazí jako PDF v náhledu a lze ji uložit.
+
+Přílohu typu ZFO uvnitř zprávy otevřete kliknutím na její název. Ve Windows a Linuxu lze soubor předat i při spuštění:
+```
+isds-schranka cesta/k/zprave.zfo
+```
+Na macOS otevření dvojklikem na soubor zatím nefunguje. Aplikace neověřuje podpis ZFO, jen zobrazí obsah.
+
 ## Autor
 JUDr. Vojtěch Říha, Ph.D., RIHA legal advokátní kancelář s.r.o. Licence MIT.
