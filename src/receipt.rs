@@ -445,3 +445,51 @@ mod offline_tests {
         assert!(pdf.starts_with(b"%PDF"));
     }
 }
+
+/// Ukázkový dokument pro předváděcí videa (ladicí sestavení): nadpis, podnadpis a odstavce na stránkách A4.
+#[cfg(feature = "demo")]
+type DocPages = Vec<Vec<(f32, f32, String, f32, bool)>>;
+
+#[cfg(feature = "demo")]
+pub fn sample_document(head: &str, title: &str, paras: &[&str]) -> Result<Vec<u8>, String> {
+    let fonts = Fonts::load()?;
+    let mut doc = Document::new();
+    let mut pages: DocPages = vec![vec![]];
+    let mut y = 70.0;
+    let push = |pages: &mut DocPages, y: &mut f32, x: f32, s: String, size: f32, bold: bool, lh: f32| {
+        if *y + lh > H - 60.0 {
+            pages.push(vec![]);
+            *y = 70.0;
+        }
+        pages.last_mut().unwrap().push((x, *y, s, size, bold));
+        *y += lh;
+    };
+    for l in fonts.wrap(head, 10.0, true, CW) {
+        push(&mut pages, &mut y, MX, l, 10.0, true, 14.0);
+    }
+    y += 24.0;
+    let tw = fonts.width(title, 15.0, true);
+    push(&mut pages, &mut y, (W - tw) / 2.0, title.to_string(), 15.0, true, 30.0);
+    for p in paras {
+        for l in fonts.wrap(p, 10.5, false, CW) {
+            push(&mut pages, &mut y, MX, l, 10.5, false, 15.0);
+        }
+        y += 8.0;
+    }
+    let total = pages.len();
+    for (i, lines) in pages.into_iter().enumerate() {
+        let mut page = doc.start_page_with(PageSettings::from_wh(W, H).ok_or("Neplatná velikost stránky.")?);
+        let mut s = page.surface();
+        fill(&mut s, INK);
+        for (x, y, t, size, bold) in lines {
+            let font = if bold { fonts.bold.clone() } else { fonts.regular.clone() };
+            s.draw_text(Point::from_xy(x, y), font, size, &t, false, TextDirection::Auto);
+        }
+        let pg = format!("{} / {total}", i + 1);
+        fill(&mut s, MUTED);
+        s.draw_text(Point::from_xy(W - MX - fonts.width(&pg, 8.0, false), H - 30.0), fonts.regular.clone(), 8.0, &pg, false, TextDirection::Auto);
+        s.finish();
+        page.finish();
+    }
+    doc.finish().map_err(|e| format!("PDF nelze vytvořit ({e:?})."))
+}

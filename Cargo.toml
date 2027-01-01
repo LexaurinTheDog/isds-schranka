@@ -8,6 +8,7 @@ repository = "https://github.com/LexaurinTheDog/isds-schranka"
 authors = ["JUDr. Vojtěch Říha, Ph.D. <RIHA legal advokátní kancelář s.r.o.>"]
 
 [dependencies]
+i-slint-backend-testing = { version = "=1.19.1", optional = true }
 getrandom = "0.2"
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
 rfd = { version = "0.15" }
@@ -34,6 +35,10 @@ keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+[features]
+# Předváděcí videa do README: vykreslí okno bez displeje s ukázkovými daty. Nepoužívá se v běžném sestavení.
+demo = ["dep:i-slint-backend-testing"]
 
 [build-dependencies]
 slint-build = "1.19"

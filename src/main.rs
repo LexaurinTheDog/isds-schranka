@@ -16,6 +16,10 @@ mod ops;
 mod preview;
 mod receipt;
 mod zfo;
+#[cfg(feature = "demo")]
+mod demo;
+#[cfg(feature = "demo")]
+mod demo_scenes;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -359,6 +363,12 @@ fn write_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     store::set_namespace(NAMESPACE);
+    #[cfg(feature = "demo")]
+    let demo = std::env::args().skip_while(|a| a != "--demo").nth(1).map(|d| {
+        // ukázka nesmí sáhnout na skutečné profily
+        std::env::set_var("ISDS_SCHRANKA_DIR", std::env::temp_dir().join("isds-schranka-demo"));
+        (demo::install(), std::path::PathBuf::from(d))
+    });
     let app = match SchrankaApp::new() {
         Ok(a) => a,
         Err(e) => {
@@ -904,7 +914,7 @@ fn main() -> ExitCode {
         }
         let ty = ops::type_label(&f.db_type);
         if !ty.is_empty() {
-            label = format!("{label} ({ty})");
+            label = format!("{label} · {ty}");
         }
         a.set_n_recipient(f.id.as_str().into());
         a.set_n_recipient_name(label.into());
@@ -1079,6 +1089,12 @@ fn main() -> ExitCode {
         if let Err(e) = read_limited(&path).and_then(|d| open_zfo_bytes(&app, &st, &name, d, 0)) {
             app.set_error(e.into());
         }
+    }
+
+    #[cfg(feature = "demo")]
+    if let Some((win, dir)) = demo {
+        demo_scenes::run(&app, &st, win, &dir);
+        return ExitCode::SUCCESS;
     }
 
     let r = app.run();

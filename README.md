@@ -6,6 +6,41 @@ Nemá žádný server pro AI agenty a s agenty není nijak propojená.
 ## Ke stažení
 Hotové aplikace pro macOS, Windows a Linux a přehled změn najdete v [poznámkách k vydání 0.2.0](https://github.com/LexaurinTheDog/isds-schranka/releases/tag/v0.2.0).
 
+## Představení
+Celé představení (3 minuty, MP4): [predstaveni.mp4](docs/video/predstaveni.mp4). Videa ukazují skutečnou aplikaci s ukázkovými daty; žádné skutečné schránky ani zprávy.
+
+### Přihlášení a doručené zprávy
+[![Přihlášení a doručené zprávy](docs/video/01-prihlaseni-a-dorucene.gif)](docs/video/01-prihlaseni-a-dorucene.mp4)
+
+Uložené schránky, přihlášení, upozornění před doručením, doručené a odeslané zprávy, detail zprávy.
+
+### Náhled příloh
+[![Náhled příloh](docs/video/02-nahled-priloh.gif)](docs/video/02-nahled-priloh.mp4)
+
+PDF, dokument Word a obrázek přímo v aplikaci.
+
+### Doručenka
+[![Doručenka](docs/video/03-dorucenka.gif)](docs/video/03-dorucenka.mp4)
+
+Čitelný opis doručenky v PDF s průběhem doručení; uložení ZFO i PDF.
+
+### Nová zpráva a hledání adresátů
+[![Nová zpráva a hledání adresátů](docs/video/04-nova-zprava.gif)](docs/video/04-nova-zprava.mp4)
+
+Návrhy z kontaktů, hledání v ISDS podle typu schránky, výběr adresáta, přílohy a potvrzení před odesláním.
+
+### Přeposlání zprávy
+[![Přeposlání zprávy](docs/video/05-preposlani.gif)](docs/video/05-preposlani.mp4)
+
+Věc s předponou Fwd:, dokumenty zprávy a původní ZFO jako přílohy.
+
+### Otevření souboru ZFO
+[![Otevření souboru ZFO](docs/video/06-otevreni-zfo.gif)](docs/video/06-otevreni-zfo.mp4)
+
+Zpráva ze souboru bez přihlášení, náhled příloh, doručenka z obálky i z načtené doručenky ZFO.
+
+Videa vyrobíte znovu skriptem `scripts/demo-videa.sh` (potřebuje Rust a ffmpeg).
+
 ## Funkce
 - Přihlášení jménem a heslem nebo Mobilním klíčem; přihlášení se ověří před uložením profilu.
 - Doručené zprávy: před prvním načtením upozornění, že se tím dodané zprávy doručují
