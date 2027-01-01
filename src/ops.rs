@@ -305,7 +305,9 @@ pub fn search_boxes(s: &Session, text: &str, scope: &str, page: u32) -> Result<(
         .find(|n| n.is_element() && n.tag_name().name() == "lastPage")
         .and_then(|n| n.text())
         .map(|t| t.trim() != "false")
-        .unwrap_or(true);
+        .unwrap_or(true)
+        // ISDS může hlásit lastPage i u první stránky z mnoha; rozhoduje celkový počet
+        && (u64::from(page) + 1) * u64::from(SEARCH_PAGE) >= total;
     Ok((results, total, last))
 }
 
