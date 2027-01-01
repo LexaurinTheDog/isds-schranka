@@ -44,6 +44,10 @@ struct State {
     /// zobrazený soubor (název, obsah) pro „Uložit…“ v náhledu
     preview: Option<(String, Vec<u8>)>,
     outgoing: Vec<Attachment>,
+    /// adresáti a odesílatelé z načtených seznamů zpráv (okamžité návrhy jako v lawoss)
+    contacts: Vec<ops::Found>,
+    /// právě zobrazené výsledky hledání
+    results: Vec<ops::Found>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -168,7 +172,7 @@ fn file_rows(files: &[Attachment]) -> ModelRc<FileRow> {
                 size: size(f.content.len()).into(),
                 ext: ext.into(),
                 badge: slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
-                previewable: preview::kind(&f.name, &f.mime) != preview::Kind::None,
+                previewable: preview::kind(&f.name, &f.mime) != preview::Kind::None || is_zfo(&f.name),
             }
         })
         .collect();
@@ -214,6 +218,107 @@ fn show_preview(a: &SchrankaApp, st: &Shared, name: &str, data: Vec<u8>, r: prev
     a.set_page(6);
 }
 
+fn is_zfo(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".zfo")
+}
+
+const MAX_ZFO: u64 = 150 << 20;
+
+/// Otevře ZFO (datovou zprávu nebo doručenku) bez přihlášení: zpráva jako detail s přílohami, doručenka jako PDF.
+fn open_zfo_bytes(a: &SchrankaApp, st: &Shared, name: &str, data: Vec<u8>, back: i32) -> Result<(), String> {
+    let p = zfo::parse(&data)?;
+    if p.delivery_info {
+        let pdf = receipt::render(&p, true)?;
+        let r = preview::pdf_pages(&pdf, &format!("Doručenka ze souboru {name}. Podpis ZFO aplikace neověřuje. "))?;
+        let id = if p.dm_id.is_empty() { "zprava".to_string() } else { p.dm_id.clone() };
+        show_preview(a, st, &format!("DD_{id}.pdf"), pdf, r, back);
+        return Ok(());
+    }
+    let mut meta = vec![
+        format!("Odesílatel: {} ({})", p.sender.name, p.sender.box_id),
+        format!("Adresát: {} ({})", p.recipient.name, p.recipient.box_id),
+    ];
+    let t = if p.delivery_time.is_empty() { String::new() } else { format!("Dodáno: {}   ", when(&p.delivery_time)) };
+    meta.push(format!("{t}ID zprávy: {}", p.dm_id));
+    if !p.to_hands.is_empty() {
+        meta.push(format!("K rukám: {}", p.to_hands));
+    }
+    meta.push(format!("Otevřeno ze souboru {name}. Podpis ZFO aplikace neověřuje."));
+    a.set_d_subject(if p.subject.is_empty() { name.into() } else { p.subject.as_str().into() });
+    a.set_d_meta(meta.join("\n").into());
+    a.set_d_files(file_rows(&p.files));
+    a.set_d_received(true);
+    a.set_d_offline(true);
+    a.set_d_back(back);
+    let mut g = st.lock().unwrap();
+    g.zfo = Some((p.dm_id.clone(), data));
+    g.detail = Some((p.dm_id, true, p.files));
+    drop(g);
+    a.set_error(SharedString::new());
+    a.set_page(3);
+    Ok(())
+}
+
+fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Soubor nelze otevřít: {e}"))?;
+    if meta.len() > MAX_ZFO {
+        return Err("Soubor je pro datovou zprávu příliš velký.".into());
+    }
+    std::fs::read(path).map_err(|e| format!("Soubor nelze přečíst: {e}"))
+}
+
+fn remember_contacts(st: &Shared, list: &[Envelope], received: bool) {
+    let mut g = st.lock().unwrap();
+    for m in list {
+        let (id, name) = if received { (&m.sender_box, &m.sender) } else { (&m.recipient_box, &m.recipient) };
+        if ops::valid_box_id(id).is_some() && !g.contacts.iter().any(|c| &c.id == id) {
+            g.contacts.push(ops::Found { id: id.clone(), name: name.clone(), ..Default::default() });
+        }
+    }
+}
+
+/// Bez diakritiky a malými písmeny, aby „rihа“ našlo „Říha“.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'á' | 'Á' => 'a', 'č' | 'Č' => 'c', 'ď' | 'Ď' => 'd', 'é' | 'É' | 'ě' | 'Ě' => 'e', 'í' | 'Í' => 'i',
+            'ň' | 'Ň' => 'n', 'ó' | 'Ó' => 'o', 'ř' | 'Ř' => 'r', 'š' | 'Š' => 's', 'ť' | 'Ť' => 't',
+            'ú' | 'Ú' | 'ů' | 'Ů' => 'u', 'ý' | 'Ý' => 'y', 'ž' | 'Ž' => 'z', c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn box_rows(list: &[ops::Found], origin: &str) -> Vec<BoxRow> {
+    list.iter()
+        .map(|f| {
+            let mut parts = vec![format!("ID {}", f.id)];
+            if !f.ico.is_empty() {
+                parts.push(format!("IČO {}", f.ico));
+            }
+            if !f.address.is_empty() {
+                parts.push(f.address.clone());
+            }
+            let ty = ops::type_label(&f.db_type);
+            if !ty.is_empty() {
+                parts.push(ty.into());
+            }
+            BoxRow {
+                id: f.id.as_str().into(),
+                name: if f.name.is_empty() { f.id.as_str().into() } else { f.name.as_str().into() },
+                detail: parts.join(" · ").into(),
+                origin: if f.db_type.is_empty() { "kontakt".into() } else { origin.into() },
+                warn: if f.send_options == "NONE" { "nelze doručit".into() } else { SharedString::new() },
+            }
+        })
+        .collect()
+}
+
+fn show_results(a: &SchrankaApp, st: &Shared, list: Vec<ops::Found>, origin: &str, note: String) {
+    a.set_n_results(ModelRc::new(VecModel::from(box_rows(&list, origin))));
+    a.set_n_search_note(note.into());
+    st.lock().unwrap().results = list;
+}
+
 fn session(st: &Shared) -> Result<Arc<Session>, String> {
     st.lock().unwrap().session.clone().ok_or_else(|| "Nejste přihlášeni.".to_string())
 }
@@ -226,6 +331,7 @@ fn enter_box(a: &SchrankaApp, st: &Shared, s: Session, label: String) {
     a.set_received(ModelRc::default());
     a.set_sent(ModelRc::default());
     a.set_secret(SharedString::new());
+    a.set_logged_in(true);
     a.set_page(2);
 }
 
@@ -394,11 +500,13 @@ fn main() -> ExitCode {
         g.outgoing.clear();
         drop(g);
         if let Some(a) = w.upgrade() {
+            a.set_logged_in(false);
             a.set_received(ModelRc::default());
             a.set_sent(ModelRc::default());
             a.set_n_files(ModelRc::default());
             a.set_n_recipient(SharedString::new());
             a.set_n_recipient_name(SharedString::new());
+            a.set_n_query(SharedString::new());
             a.set_n_subject(SharedString::new());
             a.set_n_to_hands(SharedString::new());
             a.set_status(SharedString::new());
@@ -412,11 +520,13 @@ fn main() -> ExitCode {
         let s = st.clone();
         let f = move || {
             let s = s.clone();
+            let s2 = s.clone();
             work(
                 &w,
                 "Načítám seznam zpráv…",
                 move || ops::list(&*session(&s)?, received, 1000).map_err(err_text),
                 move |a, list| {
+                    remember_contacts(&s2, &list, received);
                     if received {
                         a.set_inbox_confirmed(true);
                         a.set_received(rows(&list, true));
@@ -482,6 +592,8 @@ fn main() -> ExitCode {
                     a.set_d_meta(meta.into());
                     a.set_d_files(file_rows(&files));
                     a.set_d_received(received);
+                    a.set_d_offline(false);
+                    a.set_d_back(2);
                     let mut g = s.lock().unwrap();
                     g.zfo = signed.map(|d| (id.clone(), d));
                     g.detail = Some((id, received, files));
@@ -541,8 +653,29 @@ fn main() -> ExitCode {
 
     let w = weak.clone();
     let s = st.clone();
+    app.on_open_zfo(move || {
+        let Some(a) = w.upgrade() else { return };
+        let Some(path) = rfd::FileDialog::new().set_title("Otevřít datovou zprávu nebo doručenku").add_filter("Datová zpráva ZFO", &["zfo", "ZFO"]).pick_file() else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let back = a.get_page();
+        if let Err(e) = read_limited(&path).and_then(|d| open_zfo_bytes(&a, &s, &name, d, back)) {
+            a.set_error(e.into());
+        }
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
     app.on_preview_file(move |i| {
         let Some(f) = s.lock().unwrap().detail.as_ref().and_then(|d| d.2.get(i as usize).cloned()) else { return };
+        if is_zfo(&f.name) {
+            if let Some(a) = w.upgrade() {
+                let back = a.get_d_back();
+                if let Err(e) = open_zfo_bytes(&a, &s, &f.name, f.content, back) {
+                    a.set_error(e.into());
+                }
+            }
+            return;
+        }
         if preview::kind(&f.name, &f.mime) == preview::Kind::None {
             if let Some(a) = w.upgrade() {
                 a.set_error("Náhled tohoto formátu není k dispozici. Soubor uložte a otevřete v jiné aplikaci.".into());
@@ -637,6 +770,7 @@ fn main() -> ExitCode {
                 a.set_n_subject(fwd.chars().take(255).collect::<String>().into());
                 a.set_n_recipient(SharedString::new());
                 a.set_n_recipient_name(SharedString::new());
+                a.set_n_query(SharedString::new());
                 a.set_n_to_hands(SharedString::new());
                 a.set_n_personal(false);
                 a.set_tab(2);
@@ -646,21 +780,78 @@ fn main() -> ExitCode {
         );
     });
 
+    // Okamžité návrhy z kontaktů při psaní; přímo zadané ID schránky se rovnou převezme.
     let w = weak.clone();
     let s = st.clone();
-    app.on_lookup_recipient(move || {
+    app.on_query_changed(move |text| {
         let Some(a) = w.upgrade() else { return };
-        let id = a.get_n_recipient().to_string();
-        let s = s.clone();
+        let q = fold(text.trim());
+        a.set_n_recipient(ops::valid_box_id(&text).unwrap_or_default().into());
+        a.set_n_recipient_name(SharedString::new());
+        if q.chars().count() < 2 {
+            show_results(&a, &s, vec![], "", String::new());
+            return;
+        }
+        let hits: Vec<ops::Found> = s
+            .lock()
+            .unwrap()
+            .contacts
+            .iter()
+            .filter(|c| fold(&c.name).contains(&q) || c.id.contains(&q))
+            .take(8)
+            .cloned()
+            .collect();
+        show_results(&a, &s, hits, "kontakt", String::new());
+    });
+
+    // Hledání v seznamu datových schránek (ISDSSearch3), volitelně jen v jednom typu schránek.
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_search_isds(move || {
+        let Some(a) = w.upgrade() else { return };
+        let q = a.get_n_query().to_string();
+        let scope = ["ALL", "PO", "FO", "OVM", "PFO"][a.get_n_scope().clamp(0, 4) as usize];
+        let s2 = s.clone();
+        let s3 = s.clone();
         work(
             &w,
-            "Hledám schránku…",
-            move || ops::find_box(&*session(&s)?, &id).map_err(err_text),
-            |a, r| match r {
-                Some((name, ty)) => a.set_n_recipient_name(format!("{name} (typ {ty})").into()),
-                None => a.set_error("Schránka s tímto ID nebyla nalezena nebo není dostupná.".into()),
+            "Hledám v seznamu datových schránek…",
+            move || ops::search_boxes(&*session(&s2)?, &q, scope, 0).map_err(err_text),
+            move |a, (list, total, last)| {
+                let note = if list.is_empty() {
+                    "Žádná schránka nebyla nalezena. Zkuste jiný výraz nebo typ schránky.".to_string()
+                } else if !last || total > list.len() as u64 {
+                    format!("Nalezeno {total}, zobrazeno prvních {}. Upřesněte hledání.", list.len())
+                } else {
+                    format!("Nalezeno {total}.")
+                };
+                show_results(a, &s3, list, "ISDS", note);
             },
         );
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_pick_box(move |i| {
+        let Some(a) = w.upgrade() else { return };
+        let Some(f) = s.lock().unwrap().results.get(i as usize).cloned() else { return };
+        if f.send_options == "NONE" {
+            a.set_error("Do této schránky nelze dodat datovou zprávu (schránka je znepřístupněná nebo nepřijímá zprávy).".into());
+            return;
+        }
+        let mut label = if f.name.is_empty() { f.id.clone() } else { f.name.clone() };
+        if !f.address.is_empty() {
+            label = format!("{label}, {}", f.address);
+        }
+        let ty = ops::type_label(&f.db_type);
+        if !ty.is_empty() {
+            label = format!("{label} ({ty})");
+        }
+        a.set_n_recipient(f.id.as_str().into());
+        a.set_n_recipient_name(label.into());
+        a.set_n_query(if f.name.is_empty() { f.id.as_str().into() } else { f.name.as_str().into() });
+        a.set_error(SharedString::new());
+        show_results(&a, &s, vec![], "", String::new());
     });
 
     let w = weak.clone();
@@ -750,6 +941,7 @@ fn main() -> ExitCode {
                     a.set_n_files(ModelRc::default());
                     a.set_n_recipient(SharedString::new());
                     a.set_n_recipient_name(SharedString::new());
+                    a.set_n_query(SharedString::new());
                     a.set_n_subject(SharedString::new());
                     a.set_n_to_hands(SharedString::new());
                     a.set_n_personal(false);
@@ -793,6 +985,7 @@ fn main() -> ExitCode {
         ];
         app.set_d_files(file_rows(&files));
         app.set_n_recipient("xyz7890".into());
+        app.set_n_query("Obvodní soud pro Prahu 5".into());
         app.set_n_recipient_name("Obvodní soud pro Prahu 5, Praha 5 (typ OVM)".into());
         app.set_n_subject("Návrh na vydání platebního rozkazu".into());
         app.set_n_files(file_rows(&files));
@@ -818,6 +1011,14 @@ fn main() -> ExitCode {
                 app.set_page(2);
             }
             p => app.set_page(p),
+        }
+    }
+
+    // Soubor ZFO předaný při spuštění (dvojklik ve Windows a Linuxu, „Otevřít v programu“).
+    if let Some(path) = std::env::args_os().skip(1).map(std::path::PathBuf::from).find(|p| is_zfo(&p.to_string_lossy())) {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if let Err(e) = read_limited(&path).and_then(|d| open_zfo_bytes(&app, &st, &name, d, 0)) {
+            app.set_error(e.into());
         }
     }
 
