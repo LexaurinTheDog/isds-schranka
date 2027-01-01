@@ -48,6 +48,8 @@ struct State {
     contacts: Vec<ops::Found>,
     /// právě zobrazené výsledky hledání
     results: Vec<ops::Found>,
+    /// zpráva otevřená ze souboru ZFO a případně k ní načtená doručenka ZFO
+    offline: Option<(zfo::Parsed, Option<zfo::Parsed>)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -252,11 +254,23 @@ fn open_zfo_bytes(a: &SchrankaApp, st: &Shared, name: &str, data: Vec<u8>, back:
     a.set_d_back(back);
     let mut g = st.lock().unwrap();
     g.zfo = Some((p.dm_id.clone(), data));
+    g.offline = Some((p.clone(), None));
     g.detail = Some((p.dm_id, true, p.files));
     drop(g);
     a.set_error(SharedString::new());
     a.set_page(3);
     Ok(())
+}
+
+/// Doručenka zprávy otevřené ze souboru: z načtené doručenky ZFO doplněné o údaje ze zprávy, jinak z obálky zprávy.
+fn offline_delivery_pdf(st: &Shared) -> Option<Result<Vec<u8>, String>> {
+    let g = st.lock().unwrap();
+    let (msg, dd) = g.offline.as_ref()?;
+    let d = match dd {
+        Some(dd) => receipt::merge(dd.clone(), Some(msg)),
+        None => msg.clone(),
+    };
+    Some(receipt::render(&d, true))
 }
 
 fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -653,6 +667,29 @@ fn main() -> ExitCode {
 
     let w = weak.clone();
     let s = st.clone();
+    app.on_load_delivery_zfo(move || {
+        let Some(a) = w.upgrade() else { return };
+        let Some(path) = rfd::FileDialog::new().set_title("Načíst doručenku ZFO k této zprávě").add_filter("Doručenka ZFO", &["zfo", "ZFO"]).pick_file() else { return };
+        let r = read_limited(&path).and_then(|d| zfo::parse(&d)).and_then(|dd| {
+            let mut g = s.lock().unwrap();
+            let Some(o) = g.offline.as_mut() else { return Err("Není otevřena zpráva ze souboru.".to_string()) };
+            if !dd.delivery_info {
+                return Err("Soubor není doručenka, ale datová zpráva.".into());
+            }
+            if !o.0.dm_id.is_empty() && dd.dm_id != o.0.dm_id {
+                return Err(format!("Doručenka patří ke zprávě {}, ne ke zprávě {}.", dd.dm_id, o.0.dm_id));
+            }
+            o.1 = Some(dd);
+            Ok(())
+        });
+        match r {
+            Ok(()) => a.set_status("Doručenka načtena. Zobrazíte ji tlačítkem Náhled.".into()),
+            Err(e) => a.set_error(e.into()),
+        }
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
     app.on_open_zfo(move || {
         let Some(a) = w.upgrade() else { return };
         let Some(path) = rfd::FileDialog::new().set_title("Otevřít datovou zprávu nebo doručenku").add_filter("Datová zpráva ZFO", &["zfo", "ZFO"]).pick_file() else { return };
@@ -695,6 +732,19 @@ fn main() -> ExitCode {
     let s = st.clone();
     app.on_preview_delivery(move || {
         let Some((id, received, files)) = s.lock().unwrap().detail.clone() else { return };
+        if let Some(Some(r)) = w.upgrade().filter(|a| a.get_d_offline()).map(|_| offline_delivery_pdf(&s)) {
+            let Some(a) = w.upgrade() else { return };
+            let note = if s.lock().unwrap().offline.as_ref().is_some_and(|o| o.1.is_some()) {
+                "Čitelný opis doručenky ze souboru ZFO. Podpis aplikace neověřuje. "
+            } else {
+                "Opis údajů o dodání a doručení z obálky zprávy. Úplnou doručenku načtěte tlačítkem „Načíst doručenku ZFO…“. "
+            };
+            match r.and_then(|pdf| preview::pdf_pages(&pdf, note).map(|v| (pdf, v))) {
+                Ok((pdf, v)) => show_preview(&a, &s, &format!("DD_{id}.pdf"), pdf, v, 3),
+                Err(e) => a.set_error(e.into()),
+            }
+            return;
+        }
         let s2 = s.clone();
         let s3 = s.clone();
         work(
@@ -714,6 +764,15 @@ fn main() -> ExitCode {
     app.on_save_delivery_pdf(move || {
         let Some((id, received, files)) = s.lock().unwrap().detail.clone() else { return };
         let Some(path) = save_dialog(&format!("DD_{id}.pdf")) else { return };
+        if let Some(Some(r)) = w.upgrade().filter(|a| a.get_d_offline()).map(|_| offline_delivery_pdf(&s)) {
+            if let Some(a) = w.upgrade() {
+                match r.and_then(|pdf| write_file(&path, &pdf)) {
+                    Ok(()) => a.set_status(format!("Uloženo: {}", path.display()).into()),
+                    Err(e) => a.set_error(e.into()),
+                }
+            }
+            return;
+        }
         let s = s.clone();
         work(
             &w,

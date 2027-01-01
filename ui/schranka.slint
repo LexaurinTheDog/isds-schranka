@@ -105,6 +105,7 @@ export component SchrankaApp inherits Window {
     callback save-preview();
     callback forward();
     callback open-zfo();
+    callback load-delivery-zfo();
     callback query-changed(string);
     callback search-isds();
     callback pick-box(int);
@@ -351,12 +352,13 @@ export component SchrankaApp inherits Window {
                 Button { text: "Uložit přílohy…"; primary: true; enabled: !busy && d-files.length > 0; clicked => { save-files(); } }
                 Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-zfo(); } }
             }
-            if !d-offline: HorizontalBox {
+            HorizontalBox {
                 padding: 0;
                 Text { text: "Doručenka:"; vertical-alignment: center; color: #555; }
                 Button { text: "Náhled"; enabled: !busy; clicked => { preview-delivery(); } }
-                Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-delivery-info(); } }
+                if !d-offline: Button { text: "Uložit ZFO…"; enabled: !busy; clicked => { save-delivery-info(); } }
                 Button { text: "Uložit PDF…"; enabled: !busy; clicked => { save-delivery-pdf(); } }
+                if d-offline: Button { text: "Načíst doručenku ZFO…"; enabled: !busy; clicked => { load-delivery-zfo(); } }
                 Rectangle { horizontal-stretch: 1; }
             }
         }

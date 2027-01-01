@@ -435,3 +435,13 @@ mod tests {
         assert_eq!(format_time(""), "—");
     }
 }
+
+#[cfg(test)]
+mod offline_tests {
+    #[test]
+    fn renders_from_message_envelope() {
+        let m = crate::zfo::Parsed { dm_id: "1".into(), subject: "Věc".into(), delivery_time: "2026-01-01T10:00:00".into(), ..Default::default() };
+        let pdf = super::render(&m, true).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
+    }
+}
