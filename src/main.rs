@@ -831,3 +831,55 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod live_prod {
+    use super::*;
+
+    /// Ostrá schránka, jen nedoručující operace (odeslané zprávy, jejich ZFO a doručenky).
+    /// Vypisuje jen typy souborů, počty stran a velikosti. PNG ukládá jen u testovacího PDF a u opisu doručenky.
+    /// ISDS_LIVE_PROFILE=<profil> cargo test live_prod -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn preview_sent_messages() {
+        let name = std::env::var("ISDS_LIVE_PROFILE").expect("ISDS_LIVE_PROFILE");
+        let data = profiles().unwrap();
+        let p = data["profiles"][&name].clone();
+        assert_eq!(p["method"], "password", "test je jen pro heslo");
+        let key = format!("{name}:{}", p["revision"].as_str().unwrap());
+        let user = Store::get(&format!("{key}:username")).unwrap();
+        let secret = Store::get(&format!("{key}:secret")).unwrap();
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        st.lock().unwrap().session = Some(Arc::new(Session::password(&user, &secret, p["environment"] == "test")));
+        let out = std::env::temp_dir().join("isds-schranka-nahled-test");
+        std::fs::create_dir_all(&out).unwrap();
+        let sent = ops::list(&session(&st).unwrap(), false, 5).unwrap();
+        println!("odeslané: {} zpráv", sent.len());
+        for m in &sent {
+            let zfo_data = signed(&st, &m.dm_id, false).unwrap();
+            let files = zfo::parse(&zfo_data).unwrap().files;
+            for f in &files {
+                let k = preview::kind(&f.name, &f.mime);
+                let r = preview::render(&f.name, &f.mime, &f.content);
+                match &r {
+                    Ok(r) => println!("  zpráva {}: {:?} {} B → {} stran{}", m.dm_id, k, f.content.len(), r.pages.len(), if r.text.is_some() { " + text" } else { "" }),
+                    Err(e) => println!("  zpráva {}: {:?} {} B → bez náhledu: {e}", m.dm_id, k, f.content.len()),
+                }
+                if f.name == "test-isds-schranka.pdf" {
+                    if let Ok(r) = r {
+                        let (w, h, px) = &r.pages[0];
+                        let img = image::RgbaImage::from_raw(*w, *h, px.clone()).unwrap();
+                        img.save(out.join(format!("priloha_{}.png", m.dm_id))).unwrap();
+                    }
+                }
+            }
+            let pdf = delivery_pdf(&st, &m.dm_id, false, &files).unwrap();
+            let r = preview::pdf_pages(&pdf, "").unwrap();
+            println!("  doručenka {}: PDF {} B, {} stran", m.dm_id, pdf.len(), r.pages.len());
+            if files.iter().any(|f| f.name == "test-isds-schranka.pdf") {
+                std::fs::write(out.join(format!("DD_{}.pdf", m.dm_id)), &pdf).unwrap();
+            }
+        }
+        println!("testovací náhledy: {}", out.display());
+    }
+}
