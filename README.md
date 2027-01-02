@@ -4,9 +4,9 @@ Samostatná desktopová aplikace pro datové schránky (ISDS) pro macOS, Windows
 Nemá žádný server pro AI agenty a s agenty není nijak propojená.
 
 ## Ke stažení
-Verze 0.2.1:
-- Windows: [isds-schranka-x86_64-pc-windows-msvc.zip](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.1/isds-schranka-x86_64-pc-windows-msvc.zip)
-- Linux: [isds-schranka-x86_64-unknown-linux-gnu.tar.gz](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.1/isds-schranka-x86_64-unknown-linux-gnu.tar.gz)
+Verze 0.2.2:
+- Windows: [isds-schranka-x86_64-pc-windows-msvc.zip](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.2/isds-schranka-x86_64-pc-windows-msvc.zip)
+- Linux: [isds-schranka-x86_64-unknown-linux-gnu.tar.gz](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.2/isds-schranka-x86_64-unknown-linux-gnu.tar.gz)
 
 Verze pro macOS, kontrolní součty a přehled změn najdete v [poznámkách k vydání](https://github.com/LexaurinTheDog/isds-schranka/releases/latest).
 
@@ -79,7 +79,7 @@ Sestavenou aplikaci spustíte přímo:
 - Windows: `isds-schranka.exe`,
 - Linux: `./isds-schranka`.
 
-## Výběr adresáta a přeposlání (vývojová verze po 0.2.1)
+## Výběr adresáta a přeposlání
 
 Na kartě „Nová zpráva“ vyberte adresáta z nabídky kontaktů nebo z výsledků „Hledat v ISDS“. Samotné psaní adresáta nevybere. Pokud znáte ID schránky, můžete zvolit „Použít ID bez vyhledání“. Sedm číslic se vyhledává jako IČO. Po změně dotazu nebo filtru vyberte adresáta znovu.
 
@@ -98,7 +98,7 @@ isds-schranka cesta/k/zprave.zfo
 ```
 Na macOS otevření dvojklikem na soubor zatím nefunguje. Aplikace neověřuje podpis ZFO, jen zobrazí obsah.
 
-Ve vývojové verzi po 0.2.1 se směr zprávy ze souboru určuje podle ID aktivní schránky. Bez jednoznačné shody uvádí PDF údaje odesílatele a adresáta bez označení „Naše“ a „Vaše“. Název souboru směr neurčuje.
+Od verze 0.2.2 se směr zprávy ze souboru určuje podle ID aktivní schránky. Bez jednoznačné shody uvádí PDF údaje odesílatele a adresáta bez označení „Naše“ a „Vaše“. Název souboru směr neurčuje.
 
 ## Autor
 JUDr. Vojtěch Říha, Ph.D., RIHA legal advokátní kancelář s.r.o. Licence MIT.

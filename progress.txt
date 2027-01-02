@@ -3,3 +3,6 @@ Stav profilu resetovat v Rustu i ve Slintu. Dotaz není volba adresáta. U soubo
 
 2027-01-02 09:24 CET | fix/stabilizace-0.2.2 | src/main.rs, src/receipt.rs, src/demo_scenes.rs, src/regression.rs, ui/schranka.slint, README.md, AGENTS.md
 Pět výchozích regresních scénářů selhalo před opravou. Po opravě 25 úspěšných testů včetně 8 nových, 5 živých přeskočeno. Lokální build a Clippy s demo i bez demo prošly. Testy GUI nevyžadují okno ani přihlášení.
+
+2027-01-02 13:06 CET | v0.2.2 | PR #4 sloučen, aktualizace Cargo.toml, Cargo.lock a README.md.
+Lokální release build a Clippy pro čtyři cíle. macOS arm64, Linux x64 a Windows x64 pod Wine 10: po 25 úspěšných testech, 5 živých přeskočeno. Intel macOS: testy jen zkompilovány. Pro Wine nastavit SLINT_DEFAULT_FONT na DejaVuSans.ttf.
