@@ -254,13 +254,60 @@ impl Writer<'_> {
     }
 }
 
-pub fn render(d: &Parsed, received: bool) -> Result<Vec<u8>, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction { Received, Sent, Unknown }
+
+impl From<bool> for Direction {
+    fn from(received: bool) -> Self {
+        if received { Self::Received } else { Self::Sent }
+    }
+}
+
+impl Direction {
+    pub fn resolve(d: &Parsed, own: &str) -> Self {
+        if own.is_empty() { return Self::Unknown; }
+        match (own.eq_ignore_ascii_case(&d.sender.box_id), own.eq_ignore_ascii_case(&d.recipient.box_id)) {
+            (true, false) => Self::Sent,
+            (false, true) => Self::Received,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self { Self::Received => "DZ", Self::Sent => "ODZ", Self::Unknown => "Zprava" }
+    }
+
+    fn references(self, d: &Parsed) -> [(&'static str, &str); 4] {
+        match self {
+            Self::Unknown => [
+                ("Č. j. odesílatele", &d.sender_ref), ("Č. j. adresáta", &d.recipient_ref),
+                ("Spis. zn. odesílatele", &d.sender_ident), ("Spis. zn. adresáta", &d.recipient_ident),
+            ],
+            Self::Sent => [
+                ("Naše č. j.", &d.sender_ref), ("Vaše č. j.", &d.recipient_ref),
+                ("Naše spis. zn.", &d.sender_ident), ("Vaše spis. zn.", &d.recipient_ident),
+            ],
+            Self::Received => [
+                ("Naše č. j.", &d.recipient_ref), ("Vaše č. j.", &d.sender_ref),
+                ("Naše spis. zn.", &d.recipient_ident), ("Vaše spis. zn.", &d.sender_ident),
+            ],
+        }
+    }
+}
+
+pub fn render(d: &Parsed, direction: impl Into<Direction>) -> Result<Vec<u8>, String> {
+    let direction = direction.into();
+    let (folder, dir) = match direction {
+        Direction::Received => ("PŘIJATÉ ZPRÁVY", "Přijatá datová zpráva"),
+        Direction::Sent => ("ODESLANÉ ZPRÁVY", "Odeslaná datová zpráva"),
+        Direction::Unknown => ("SOUBOR ZFO", "Datová zpráva"),
+    };
     let fonts = Fonts::load()?;
     let mut w = Writer { doc: Document::new(), f: &fonts, lines: vec![], rects: vec![], pages: vec![], y: 0.0 };
     w.new_page();
     let dm = if d.dm_id.is_empty() { "—" } else { &d.dm_id };
 
-    let crumb = format!("{}  ›  DETAIL ZPRÁVY {dm}", if received { "PŘIJATÉ ZPRÁVY" } else { "ODESLANÉ ZPRÁVY" });
+    let crumb = format!("{folder}  ›  DETAIL ZPRÁVY {dm}");
     let y = w.y + 8.0;
     w.text(false, y, &crumb, 8.0, true, BLUE);
     w.y += 14.0;
@@ -292,10 +339,9 @@ pub fn render(d: &Parsed, received: bool) -> Result<Vec<u8>, String> {
     w.row("Stav", crate::ops::status_text(d.status));
     w.row("Dodáno", &format_time(&d.delivery_time));
     w.row("Doručeno", &if d.acceptance_time.is_empty() { String::new() } else { format_time(&d.acceptance_time) });
-    w.row("Naše č. j.", if received { &d.recipient_ref } else { &d.sender_ref });
-    w.row("Vaše č. j.", if received { &d.sender_ref } else { &d.recipient_ref });
-    w.row("Naše spis. zn.", if received { &d.recipient_ident } else { &d.sender_ident });
-    w.row("Vaše spis. zn.", if received { &d.sender_ident } else { &d.recipient_ident });
+    for (label, value) in direction.references(d) {
+        w.row(label, value);
+    }
     w.row("Do vlastních rukou", if d.personal_delivery { "ano" } else { "" });
     w.y += 3.0;
     w.rule();
@@ -353,7 +399,6 @@ pub fn render(d: &Parsed, received: bool) -> Result<Vec<u8>, String> {
         t(&mut s, MX + 30.0, 32.0, if i == 0 { "DORUČENKA DATOVÉ ZPRÁVY" } else { "DORUČENKA DATOVÉ ZPRÁVY (pokračování)" }, 8.0, false, PALE);
         let idt = format!("ID: {dm}");
         t(&mut s, W - MX - fonts.width(&idt, 9.5, true), 20.0, &idt, 9.5, true, WHITE);
-        let dir = if received { "Přijatá datová zpráva" } else { "Odeslaná datová zpráva" };
         t(&mut s, W - MX - fonts.width(dir, 8.0, false), 32.0, dir, 8.0, false, PALE);
         for (x, y, rw, rh, c) in rects {
             rect(&mut s, x, y, rw, rh, c);
@@ -438,6 +483,24 @@ mod tests {
 
 #[cfg(test)]
 mod offline_tests {
+    #[test]
+    fn direction_and_references_follow_parties_not_filename() {
+        use super::{Direction::*, Direction, Parsed};
+        let mut m = Parsed { sender_ref: "A1".into(), recipient_ref: "B2".into(),
+            sender_ident: "A3".into(), recipient_ident: "B4".into(), ..Default::default() };
+        m.sender.box_id = "abc1234".into();
+        m.recipient.box_id = "xyz5678".into();
+        assert_eq!(Direction::resolve(&m, "ABC1234"), Sent);
+        assert_eq!(Direction::resolve(&m, "xyz5678"), Received);
+        assert_eq!(Direction::resolve(&m, "zzz0000"), Unknown);
+        assert_eq!(Direction::resolve(&m, ""), Unknown);
+        assert_eq!(Sent.references(&m).map(|r| r.1), ["A1","B2","A3","B4"]);
+        assert_eq!(Received.references(&m).map(|r| r.1), ["B2","A1","B4","A3"]);
+        assert_eq!(Unknown.references(&m)[0], ("Č. j. odesílatele", "A1"));
+        assert_eq!(Unknown.references(&m)[3], ("Spis. zn. adresáta", "B4"));
+        m.recipient.box_id.clone_from(&m.sender.box_id);
+        assert_eq!(Direction::resolve(&m, "abc1234"), Unknown);
+    }
     #[test]
     fn renders_from_message_envelope() {
         let m = crate::zfo::Parsed { dm_id: "1".into(), subject: "Věc".into(), delivery_time: "2026-01-01T10:00:00".into(), ..Default::default() };

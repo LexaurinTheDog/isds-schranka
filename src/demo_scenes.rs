@@ -217,7 +217,7 @@ fn open_detail(a: &SchrankaApp, st: &Shared, m: &Msg) {
     a.set_d_back(2);
     let mut g = st.lock().unwrap();
     g.zfo = Some((m.id.into(), message_zfo(m, &files)));
-    g.detail = Some((m.id.into(), true, files));
+    g.detail = Some((m.id.into(), Direction::Received, files));
     drop(g);
     a.set_page(3);
 }

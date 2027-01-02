@@ -1,0 +1,5 @@
+## Codebase Patterns
+Stav profilu resetovat v Rustu i ve Slintu. Dotaz není volba adresáta. U souboru ZFO rozlišovat také neznámý směr.
+
+2027-01-02 09:24 CET | fix/stabilizace-0.2.2 | src/main.rs, src/receipt.rs, src/demo_scenes.rs, src/regression.rs, ui/schranka.slint, README.md, AGENTS.md
+Pět výchozích regresních scénářů selhalo před opravou. Po opravě 25 úspěšných testů včetně 8 nových, 5 živých přeskočeno. Lokální build a Clippy s demo i bez demo prošly. Testy GUI nevyžadují okno ani přihlášení.
