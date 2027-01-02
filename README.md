@@ -4,9 +4,9 @@ Samostatná desktopová aplikace pro datové schránky (ISDS) pro macOS, Windows
 Nemá žádný server pro AI agenty a s agenty není nijak propojená.
 
 ## Ke stažení
-Verze 0.2.2:
-- Windows: [isds-schranka-x86_64-pc-windows-msvc.zip](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.2/isds-schranka-x86_64-pc-windows-msvc.zip)
-- Linux: [isds-schranka-x86_64-unknown-linux-gnu.tar.gz](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.2/isds-schranka-x86_64-unknown-linux-gnu.tar.gz)
+Verze 0.2.3:
+- Windows: [isds-schranka-x86_64-pc-windows-msvc.zip](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.3/isds-schranka-x86_64-pc-windows-msvc.zip)
+- Linux: [isds-schranka-x86_64-unknown-linux-gnu.tar.gz](https://github.com/LexaurinTheDog/isds-schranka/releases/download/v0.2.3/isds-schranka-x86_64-unknown-linux-gnu.tar.gz)
 
 Verze pro macOS, kontrolní součty a přehled změn najdete v [poznámkách k vydání](https://github.com/LexaurinTheDog/isds-schranka/releases/latest).
 
@@ -79,6 +79,14 @@ Sestavenou aplikaci spustíte přímo:
 - Windows: `isds-schranka.exe`,
 - Linux: `./isds-schranka`.
 
+## Profily, přílohy a odeslané zprávy
+
+Název profilu může mít 1 až 32 znaků: A–Z, a–z, číslice, spojovník a podtržítko. Pokud aplikace oznámí neúplný profil, zvolte „Přidat schránku…“ a použijte nový název.
+
+Při přidávání více dokumentů zkontrolujte před odesláním seznam příloh. Aplikace vypíše všechny soubory, které nešlo načíst. Při hromadném ukládání pokračuje po chybě dalším souborem a uvede počet uložených příloh i jednotlivé chyby.
+
+Po potvrzeném odeslání se automaticky obnoví jen seznam odeslaných zpráv. Pokud vidíte ID odeslané zprávy, ale seznam se neobnovil, použijte „Obnovit“. Zprávu znovu neodesílejte.
+
 ## Výběr adresáta a přeposlání
 
 Na kartě „Nová zpráva“ vyberte adresáta z nabídky kontaktů nebo z výsledků „Hledat v ISDS“. Samotné psaní adresáta nevybere. Pokud znáte ID schránky, můžete zvolit „Použít ID bez vyhledání“. Sedm číslic se vyhledává jako IČO. Po změně dotazu nebo filtru vyberte adresáta znovu.
@@ -92,7 +100,7 @@ Soubor ZFO (datovou zprávu nebo doručenku) otevřete i bez přihlášení:
 3. Datová zpráva se zobrazí jako detail s přílohami, které lze prohlížet a ukládat. Doručenka se zobrazí jako PDF v náhledu a lze ji uložit.
 4. U datové zprávy je v řádku „Doručenka“ tlačítko Náhled a „Uložit PDF…“. Bez dalšího souboru ukáže čas dodání a doručení z obálky zprávy. Úplnou doručenku včetně průběhu doručení přidáte tlačítkem „Načíst doručenku ZFO…“. Aplikace zkontroluje, že doručenka patří ke stejné zprávě.
 
-Přílohu typu ZFO uvnitř zprávy otevřete kliknutím na její název. Ve Windows a Linuxu lze soubor předat i při spuštění:
+Přílohu typu ZFO uvnitř zprávy otevřete kliknutím na její název. Tlačítko „Zpět“ se vrací po jednotlivých úrovních a obnoví i dříve načtenou doručenku nadřazené zprávy. Ve Windows a Linuxu lze soubor předat i při spuštění:
 ```
 isds-schranka cesta/k/zprave.zfo
 ```

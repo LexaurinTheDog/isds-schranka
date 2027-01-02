@@ -10,6 +10,14 @@ export struct FileRow { name: string, size: string, ext: string, badge: color, p
 component Heading inherits Text { font-size: 20px; font-weight: 700; wrap: word-wrap; }
 component Note inherits Text { wrap: word-wrap; color: #555; }
 component Error inherits Text { wrap: word-wrap; color: #b00020; }
+component ErrorList inherits ScrollView {
+    in property <string> message;
+    height: min(90px, max(30px, lines.preferred-height + 8px));
+    VerticalLayout {
+        alignment: start;
+        lines := Error { text: message; }
+    }
+}
 // Ikona souboru: barevný štítek s příponou (PDF červeně, dokumenty modře, obrázky fialově).
 component FileIcon inherits Rectangle {
     in property <string> ext;
@@ -99,6 +107,7 @@ export component SchrankaApp inherits Window {
     callback load-sent();
     callback open-message(bool, string);
     callback save-files();
+    callback back-detail();
     callback save-zfo();
     callback save-delivery-info();
     callback save-delivery-pdf();
@@ -331,7 +340,7 @@ export component SchrankaApp inherits Window {
                 }
             }
             if status != "": Note { text: status; }
-            if error != "": Error { text: error; }
+            if error != "": ErrorList { message: error; }
         }
 
         // ---------- 3 detail ----------
@@ -362,10 +371,10 @@ export component SchrankaApp inherits Window {
                 }
             }
             if status != "": Note { text: status; }
-            if error != "": Error { text: error; }
+            if error != "": ErrorList { message: error; }
             HorizontalBox {
                 padding: 0;
-                Button { text: "Zpět"; enabled: !busy; clicked => { page = d-back; } }
+                Button { text: "Zpět"; enabled: !busy; clicked => { back-detail(); } }
                 Button { text: "Přeposlat…"; enabled: !busy && logged-in && d-files.length > 0; clicked => { forward(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "Uložit přílohy…"; primary: true; enabled: !busy && d-files.length > 0; clicked => { save-files(); } }

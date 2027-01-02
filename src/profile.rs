@@ -26,7 +26,7 @@ pub fn valid_profile(name: &str) -> bool {
         && name.len() <= 32
         && name
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
 // ---------------------------------------------------------------- profiles.json

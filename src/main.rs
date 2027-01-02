@@ -39,8 +39,18 @@ slint::include_modules!();
 
 const NAMESPACE: &str = "isds-schranka";
 
+struct ParentDetail {
+    subject: String,
+    meta: String,
+    detail: (String, Direction, Vec<Attachment>),
+    zfo: Option<(String, Vec<u8>)>,
+    offline: Option<(zfo::Parsed, Option<zfo::Parsed>)>,
+    back: i32,
+}
+
 #[derive(Default)]
 struct State {
+    parents: Vec<ParentDetail>,
     session: Option<Arc<Session>>,
     own_box: String,
     cancel: Arc<AtomicBool>,
@@ -266,6 +276,24 @@ fn open_zfo_bytes(a: &SchrankaApp, st: &Shared, name: &str, data: Vec<u8>, back:
         meta.push(format!("K rukám: {}", p.to_hands));
     }
     meta.push(format!("Otevřeno ze souboru {name}. Podpis ZFO aplikace neověřuje."));
+    // Až po úspěšném načtení přesunout původní detail, nekopírovat jeho přílohy.
+    {
+        let mut g = st.lock().unwrap();
+        if back == 3 {
+            let parent = ParentDetail {
+                subject: a.get_d_subject().to_string(),
+                meta: a.get_d_meta().to_string(),
+                detail: g.detail.take().ok_or("Chybí původní zpráva.")?,
+                zfo: g.zfo.take(),
+                offline: g.offline.take(),
+                back: a.get_d_back(),
+            };
+            g.parents.push(parent);
+        } else {
+            g.parents.clear();
+        }
+    }
+    a.set_status("".into());
     a.set_d_subject(if p.subject.is_empty() { name.into() } else { p.subject.as_str().into() });
     a.set_d_meta(meta.join("\n").into());
     a.set_d_files(file_rows(&p.files));
@@ -432,6 +460,68 @@ fn write_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("Soubor {} nelze uložit: {e}", path.display()))
 }
 
+fn profile_revision(prof: &Value) -> Result<String, String> {
+    prof["revision"].as_str()
+        .filter(|rev| rev.len() == 32 && rev.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(String::from)
+        .ok_or_else(|| "Profil je neúplný nebo poškozený. Zvolte „Přidat schránku…“ a uložte ji pod novým názvem.".into())
+}
+
+fn finish_sent_refresh(a: &SchrankaApp, st: &Shared, id: &str, result: Result<Vec<Envelope>, String>) {
+    a.set_error("".into());
+    let confirmation = format!("Zpráva odeslána, ID {id}.");
+    a.set_status(confirmation.into());
+    match result {
+        Ok(list) => {
+            remember_contacts(st, &list, false);
+            a.set_sent(rows(&list, false));
+            if !list.iter().any(|m| m.dm_id == id) {
+                a.set_status(format!("Zpráva odeslána, ID {id}. V seznamu zatím není. Zvolte později Obnovit.").into());
+            }
+        }
+        Err(e) => a.set_error(format!("Selhala pouze obnova seznamu: {e}. Zvolte Obnovit, zprávu znovu neodesílejte.").into()),
+    }
+}
+
+fn save_batch(dir: &std::path::Path, id: &str, files: &[Attachment],
+    mut write: impl FnMut(&std::path::Path, &[u8]) -> Result<(), String>) -> (String, String) {
+    let mut errors = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let name = ops::safe_filename(&f.name, &format!("{id}_priloha_{}", i + 1));
+        let path = ops::unique_path(dir, &name);
+        if let Err(e) = write(&path, &f.content) {
+            errors.push(format!("{}: {e}", path.display()));
+        }
+    }
+    (format!("Uloženo příloh: {} z {}. Složka: {}", files.len() - errors.len(), files.len(), dir.display()), errors.join("\n"))
+}
+
+fn write_attachment(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(data).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn read_batch(paths: Vec<std::path::PathBuf>) -> (Vec<Attachment>, String) {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    for p in paths {
+        match std::fs::read(&p) {
+            Ok(content) => {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                files.push(Attachment { mime: ops::mime_for(&name).into(), name, content });
+            }
+            Err(e) => errors.push(format!("Soubor {} nelze přečíst: {e}", p.display())),
+        }
+    }
+    (files, errors.join("\n"))
+}
+
 fn main() -> ExitCode {
     store::set_namespace(NAMESPACE);
     #[cfg(feature = "demo")]
@@ -555,7 +645,13 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
                 return;
             }
         };
-        let Some(rev) = prof["revision"].as_str().map(String::from) else { return };
+        let rev = match profile_revision(&prof) {
+            Ok(rev) => rev,
+            Err(e) => {
+                if let Some(a) = w.upgrade() { a.set_error(e.into()); }
+                return;
+            }
+        };
         let mobile = prof["method"] == "mobile_key";
         let test = prof["environment"] == "test";
         let label = format!("{} ({})", prof["box_name"].as_str().unwrap_or(&name), prof["box_id"].as_str().unwrap_or(""));
@@ -680,6 +776,7 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
                     a.set_d_back(2);
                     let mut g = s.lock().unwrap();
                     g.zfo = signed.map(|d| (id.clone(), d));
+                    g.parents.clear();
                     g.offline = None;
                     g.detail = Some((id, received.into(), files));
                     drop(g);
@@ -691,23 +788,41 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
 
     let w = weak.clone();
     let s = st.clone();
-    app.on_save_files(move || {
+    app.on_back_detail(move || {
         let Some(a) = w.upgrade() else { return };
-        let g = s.lock().unwrap();
-        let Some((id, _, files)) = g.detail.as_ref() else { return };
-        let Some(dir) = rfd::FileDialog::new().set_title("Složka pro přílohy").pick_folder() else { return };
-        let mut n = 0;
-        for (i, f) in files.iter().enumerate() {
-            let name = ops::safe_filename(&f.name, &format!("{id}_priloha_{}", i + 1));
-            match write_file(&ops::unique_path(&dir, &name), &f.content) {
-                Ok(()) => n += 1,
-                Err(e) => {
-                    a.set_error(e.into());
-                    return;
-                }
-            }
+        if a.get_busy() { return; }
+        let mut g = s.lock().unwrap();
+        a.set_status("".into());
+        a.set_error("".into());
+        if let Some(parent) = g.parents.pop() {
+            a.set_d_subject(parent.subject.into());
+            a.set_d_meta(parent.meta.into());
+            a.set_d_files(file_rows(&parent.detail.2));
+            a.set_d_received(parent.detail.1 == Direction::Received);
+            a.set_d_offline(parent.offline.is_some());
+            a.set_d_back(parent.back);
+            g.detail = Some(parent.detail);
+            g.offline = parent.offline;
+            g.zfo = parent.zfo;
+        } else {
+            g.detail = None;
+            g.offline = None;
+            g.zfo = None;
+            a.set_page(a.get_d_back());
         }
-        a.set_status(format!("Uloženo {n} příloh do {}.", dir.display()).into());
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
+    app.on_save_files(move || {
+        if w.upgrade().is_none_or(|a| a.get_busy()) { return; }
+        let Some(dir) = rfd::FileDialog::new().set_title("Složka pro přílohy").pick_folder() else { return };
+        let Some((id, _, files)) = s.lock().unwrap().detail.clone() else { return };
+        work(&w, "Ukládám přílohy…", move || Ok(save_batch(&dir, &id, &files, write_attachment)),
+            |a, (status, errors)| {
+                a.set_status(status.into());
+                a.set_error(errors.into());
+            });
     });
 
     for delivery in [false, true] {
@@ -777,8 +892,7 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
         let Some(f) = s.lock().unwrap().detail.as_ref().and_then(|d| d.2.get(i as usize).cloned()) else { return };
         if is_zfo(&f.name) {
             if let Some(a) = w.upgrade() {
-                let back = a.get_d_back();
-                if let Err(e) = open_zfo_bytes(&a, &s, &f.name, f.content, back) {
+                if let Err(e) = open_zfo_bytes(&a, &s, &f.name, f.content, 3) {
                     a.set_error(e.into());
                 }
             }
@@ -892,6 +1006,7 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
             move |a, zfo| {
                 let mut g = s3.lock().unwrap();
                 g.outgoing = files.clone();
+                g.parents.clear();
                 let note = match zfo {
                     Some((id, data)) => {
                         let prefix = received.prefix();
@@ -1014,19 +1129,19 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
     let w = weak.clone();
     let s = st.clone();
     app.on_add_files(move || {
-        let Some(a) = w.upgrade() else { return };
+        if w.upgrade().is_none_or(|a| a.get_busy()) { return; }
         let Some(paths) = rfd::FileDialog::new().set_title("Dokumenty k odeslání").pick_files() else { return };
-        let mut g = s.lock().unwrap();
-        for p in paths {
-            match std::fs::read(&p) {
-                Ok(content) => {
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    g.outgoing.push(Attachment { mime: ops::mime_for(&name).into(), name, content });
-                }
-                Err(e) => a.set_error(format!("Soubor {} nelze přečíst: {e}", p.display()).into()),
+        let total = paths.len();
+        let s = s.clone();
+        work(&w, "Načítám přílohy…", move || Ok(read_batch(paths)), move |a, (files, errors)| {
+            if !errors.is_empty() {
+                a.set_status(format!("Přidáno příloh: {} z {total}. Zkontrolujte seznam dokumentů.", files.len()).into());
             }
-        }
-        a.set_n_files(file_rows(&g.outgoing));
+            a.set_error(errors.into());
+            let mut g = s.lock().unwrap();
+            g.outgoing.extend(files);
+            a.set_n_files(file_rows(&g.outgoing));
+        });
     });
 
     let w = weak.clone();
@@ -1093,7 +1208,7 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
             move || ops::send(&*session(&s2)?, &m).map_err(err_text),
             {
                 let s = s.clone();
-                move |a, id| {
+                move |a, id: String| {
                     s.lock().unwrap().outgoing.clear();
                     a.set_n_files(ModelRc::default());
                     clear_selection(a, &s);
@@ -1102,10 +1217,13 @@ fn bind_handlers(app: &SchrankaApp, st: &Shared) {
                     a.set_n_to_hands(SharedString::new());
                     a.set_n_personal(false);
                     a.set_confirm_check(false);
-                    a.set_sent(ModelRc::default());
                     a.set_tab(1);
                     a.set_page(2);
-                    a.set_status(format!("Zpráva odeslána, ID {id}.").into());
+                    let reader = s.clone();
+                    // Potvrzené odeslání už neopakovat ani při chybě samostatného čtení.
+                    work(&a.as_weak(), &format!("Zpráva odeslána, ID {id}. Obnovuji odeslané…"),
+                        move || Ok(session(&reader).and_then(|ses| ops::list(&ses, false, 1000).map_err(err_text))),
+                        move |a, result| finish_sent_refresh(a, &s, &id, result));
                 }
             },
         );

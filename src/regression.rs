@@ -25,6 +25,9 @@ fn fixture() -> (SchrankaApp, Shared) {
     (app, st)
 }
 
+#[path = "regression_p2.rs"]
+mod p2;
+
 #[test]
 fn logout_clears_profile_and_suggestions() {
     let (a, s) = fixture();

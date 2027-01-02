@@ -6,3 +6,6 @@ Pět výchozích regresních scénářů selhalo před opravou. Po opravě 25 ú
 
 2027-01-02 13:06 CET | v0.2.2 | PR #4 sloučen, aktualizace Cargo.toml, Cargo.lock a README.md.
 Lokální release build a Clippy pro čtyři cíle. macOS arm64, Linux x64 a Windows x64 pod Wine 10: po 25 úspěšných testech, 5 živých přeskočeno. Intel macOS: testy jen zkompilovány. Pro Wine nastavit SLINT_DEFAULT_FONT na DejaVuSans.ttf.
+
+2027-01-02 13:49 CET | v0.2.3 | src/main.rs, src/profile.rs, src/regression.rs, src/regression_p2.rs, ui/schranka.slint, Cargo.toml, Cargo.lock, README.md, AGENTS.md
+Opravy P2: historie vnořených ZFO, samostatná obnova odeslaných, výsledky dávkového uložení a čtení příloh, validace názvu a hlášení neplatné revize. Sedm nových regresí. Lokální release Clippy a build pro čtyři cíle; macOS arm64, Linux x64 a Windows x64 pod Wine 10: po 32 úspěšných testech, 5 živých přeskočeno. Intel macOS: testy jen zkompilovány. Při úspěšné obnově vždy zrušit předchozí chybu.
