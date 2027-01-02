@@ -30,6 +30,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use zeroize::Zeroizing;
 
 use ops::{Attachment, Envelope};
+use receipt::Direction;
 use profile::{delete_profile, free_name, read_profiles, save_profile, state_dir, valid_profile};
 use store::Store;
 use verify::{Session, VerifyError};
@@ -41,8 +42,9 @@ const NAMESPACE: &str = "isds-schranka";
 #[derive(Default)]
 struct State {
     session: Option<Arc<Session>>,
+    own_box: String,
     cancel: Arc<AtomicBool>,
-    detail: Option<(String, bool, Vec<Attachment>)>,
+    detail: Option<(String, Direction, Vec<Attachment>)>,
     /// podepsaná zpráva otevřeného detailu (ID, ZFO), stahuje se jen jednou
     zfo: Option<(String, Vec<u8>)>,
     /// zobrazený soubor (název, obsah) pro „Uložit…“ v náhledu
@@ -106,25 +108,33 @@ fn work<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
     done: impl FnOnce(&SchrankaApp, T) + Send + 'static,
 ) {
-    if let Some(a) = weak.upgrade() {
-        a.set_busy(true);
-        a.set_error(SharedString::new());
-        a.set_status(status.into());
-    }
+    // Jediná aktivní operace v okně, včetně volání z klávesnice.
+    let Some(a) = weak.upgrade() else { return };
+    if a.get_busy() { return; }
+    let ticket = a.get_work_id().wrapping_add(1);
+    a.set_work_id(ticket);
+    a.set_busy(true);
+    a.set_error(SharedString::new());
+    a.set_status(status.into());
     let weak = weak.clone();
     std::thread::spawn(move || {
         let r = job();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(a) = weak.upgrade() {
-                a.set_busy(false);
-                a.set_status(SharedString::new());
-                match r {
-                    Ok(v) => done(&a, v),
-                    Err(e) => a.set_error(e.into()),
-                }
+                complete_work(&a, ticket, r, done);
             }
         });
     });
+}
+
+fn complete_work<T>(a: &SchrankaApp, ticket: i32, result: Result<T, String>, done: impl FnOnce(&SchrankaApp, T)) {
+    if a.get_work_id() != ticket || !a.get_busy() { return; }
+    a.set_busy(false);
+    a.set_status(SharedString::new());
+    match result {
+        Ok(v) => done(a, v),
+        Err(e) => a.set_error(e.into()),
+    }
 }
 
 fn refresh_profiles(a: &SchrankaApp) {
@@ -186,19 +196,24 @@ fn file_rows(files: &[Attachment]) -> ModelRc<FileRow> {
 }
 
 /// Podepsaná zpráva otevřeného detailu; stáhne se nejvýš jednou.
-fn signed(st: &Shared, id: &str, received: bool) -> Result<Vec<u8>, String> {
+fn signed(st: &Shared, id: &str, direction: impl Into<Direction>) -> Result<Vec<u8>, String> {
     if let Some((cid, d)) = st.lock().unwrap().zfo.as_ref() {
         if cid == id {
             return Ok(d.clone());
         }
     }
+    let received = match direction.into() {
+        Direction::Unknown => return Err("Zdrojový soubor ZFO není dostupný.".into()),
+        Direction::Received => true,
+        Direction::Sent => false,
+    };
     let d = ops::signed_zfo(&*session(st)?, id, received).map_err(err_text)?;
     st.lock().unwrap().zfo = Some((id.to_string(), d.clone()));
     Ok(d)
 }
 
 /// Čitelný opis doručenky v PDF z podepsané doručenky ZFO, doplněný o seznam písemností zprávy.
-fn delivery_pdf(st: &Shared, id: &str, received: bool, files: &[Attachment]) -> Result<Vec<u8>, String> {
+fn delivery_pdf(st: &Shared, id: &str, received: impl Into<Direction>, files: &[Attachment]) -> Result<Vec<u8>, String> {
     let dd = ops::signed_delivery_info(&*session(st)?, id).map_err(err_text)?;
     let parsed = zfo::parse(&dd)?;
     if !parsed.delivery_info {
@@ -233,8 +248,9 @@ const MAX_ZFO: u64 = 150 << 20;
 /// Otevře ZFO (datovou zprávu nebo doručenku) bez přihlášení: zpráva jako detail s přílohami, doručenka jako PDF.
 fn open_zfo_bytes(a: &SchrankaApp, st: &Shared, name: &str, data: Vec<u8>, back: i32) -> Result<(), String> {
     let p = zfo::parse(&data)?;
+    let direction = Direction::resolve(&p, &st.lock().unwrap().own_box);
     if p.delivery_info {
-        let pdf = receipt::render(&p, true)?;
+        let pdf = receipt::render(&p, direction)?;
         let r = preview::pdf_pages(&pdf, &format!("Doručenka ze souboru {name}. Podpis ZFO aplikace neověřuje. "))?;
         let id = if p.dm_id.is_empty() { "zprava".to_string() } else { p.dm_id.clone() };
         show_preview(a, st, &format!("DD_{id}.pdf"), pdf, r, back);
@@ -253,13 +269,13 @@ fn open_zfo_bytes(a: &SchrankaApp, st: &Shared, name: &str, data: Vec<u8>, back:
     a.set_d_subject(if p.subject.is_empty() { name.into() } else { p.subject.as_str().into() });
     a.set_d_meta(meta.join("\n").into());
     a.set_d_files(file_rows(&p.files));
-    a.set_d_received(true);
+    a.set_d_received(direction == Direction::Received);
     a.set_d_offline(true);
     a.set_d_back(back);
     let mut g = st.lock().unwrap();
     g.zfo = Some((p.dm_id.clone(), data));
     g.offline = Some((p.clone(), None));
-    g.detail = Some((p.dm_id, true, p.files));
+    g.detail = Some((p.dm_id, direction, p.files));
     drop(g);
     a.set_error(SharedString::new());
     a.set_page(3);
@@ -274,7 +290,9 @@ fn offline_delivery_pdf(st: &Shared) -> Option<Result<Vec<u8>, String>> {
         Some(dd) => receipt::merge(dd.clone(), Some(msg)),
         None => msg.clone(),
     };
-    Some(receipt::render(&d, true))
+    let direction = Direction::resolve(msg, &g.own_box);
+    drop(g);
+    Some(receipt::render(&d, direction))
 }
 
 fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -341,14 +359,67 @@ fn session(st: &Shared) -> Result<Arc<Session>, String> {
     st.lock().unwrap().session.clone().ok_or_else(|| "Nejste přihlášeni.".to_string())
 }
 
-fn enter_box(a: &SchrankaApp, st: &Shared, s: Session, label: String) {
-    st.lock().unwrap().session = Some(Arc::new(s));
-    a.set_box_label(label.into());
-    a.set_tab(0);
-    a.set_inbox_confirmed(false);
+fn clear_selection(a: &SchrankaApp, st: &Shared) {
+    a.set_can_use_id(false);
+    a.set_n_recipient(SharedString::new());
+    a.set_n_recipient_name(SharedString::new());
+    show_results(a, st, vec![], "", String::new());
+}
+
+fn reset_box(a: &SchrankaApp, st: &Shared) {
+    a.set_work_id(a.get_work_id().wrapping_add(1));
+    a.set_busy(false);
+    let old = std::mem::take(&mut *st.lock().unwrap());
+    old.cancel.store(true, Ordering::Relaxed);
+    drop(old);
+    clear_selection(a, st);
+    a.set_logged_in(false);
+    a.set_box_label("".into());
     a.set_received(ModelRc::default());
     a.set_sent(ModelRc::default());
-    a.set_secret(SharedString::new());
+    a.set_inbox_confirmed(false);
+    a.set_tab(0);
+    a.set_n_files(ModelRc::default());
+    a.set_n_query("".into());
+    a.set_n_subject("".into());
+    a.set_n_to_hands("".into());
+    a.set_n_personal(false);
+    a.set_n_scope(0);
+    a.set_confirm_check(false);
+    a.set_confirm_text("".into());
+    a.set_d_subject("".into());
+    a.set_d_meta("".into());
+    a.set_d_files(ModelRc::default());
+    a.set_d_offline(false);
+    a.set_d_received(false);
+    a.set_d_back(2);
+    a.set_p_name("".into());
+    a.set_p_note("".into());
+    a.set_p_text("".into());
+    a.set_p_pages(ModelRc::default());
+    a.set_p_back(3);
+    a.set_status("".into());
+    a.set_error("".into());
+    a.set_pending_delete("".into());
+    a.set_secret("".into());
+    a.set_username("".into());
+    a.set_profile_name("".into());
+}
+
+fn has_draft(a: &SchrankaApp, st: &Shared) -> bool {
+    !a.get_n_query().is_empty() || !a.get_n_recipient().is_empty()
+        || !a.get_n_subject().is_empty() || !a.get_n_to_hands().is_empty()
+        || a.get_n_personal() || !st.lock().unwrap().outgoing.is_empty()
+}
+
+fn enter_box(a: &SchrankaApp, st: &Shared, s: Session, label: String, id: String) {
+    reset_box(a, st);
+    {
+        let mut g = st.lock().unwrap();
+        g.session = Some(Arc::new(s));
+        g.own_box = id;
+    }
+    a.set_box_label(label.into());
     a.set_logged_in(true);
     a.set_page(2);
 }
@@ -380,6 +451,11 @@ fn main() -> ExitCode {
     app.set_store_label(Store::Keyring.label().into());
     refresh_profiles(&app);
     let st: Shared = Arc::new(Mutex::new(State::default()));
+    bind_handlers(&app, &st);
+    run_app(app, st, #[cfg(feature = "demo")] demo)
+}
+
+fn bind_handlers(app: &SchrankaApp, st: &Shared) {
     let weak = app.as_weak();
 
     app.on_open_url(|u| open_url(&u));
@@ -454,13 +530,13 @@ fn main() -> ExitCode {
                 });
                 save_profile(&state_dir(), data, &name, p, false, &Store::Keyring, (&username, &secret))
                     .map_err(|e| format!("Přihlášení je v pořádku, ale uložení selhalo: {e:?}"))?;
-                Ok((session, format!("{} ({})", acc.box_name, acc.box_id)))
+                Ok((session, format!("{} ({})", acc.box_name, acc.box_id), acc.box_id))
             },
             {
                 let s = s.clone();
-                move |a, (session, label)| {
+                move |a, (session, label, id)| {
                     refresh_profiles(a);
-                    enter_box(a, &s, session, label);
+                    enter_box(a, &s, session, label, id);
                 }
             },
         );
@@ -503,12 +579,12 @@ fn main() -> ExitCode {
                 }
                 .map_err(err_text)?;
                 // Ověří přihlášení (jen údaje o schránce, nic se nedoručuje).
-                session.account().map_err(err_text)?;
-                Ok(session)
+                let account = session.account().map_err(err_text)?;
+                Ok((session, account.box_id))
             },
             {
                 let s = s.clone();
-                move |a, session| enter_box(a, &s, session, label)
+                move |a, (session, id)| enter_box(a, &s, session, label, id)
             },
         );
     });
@@ -516,25 +592,9 @@ fn main() -> ExitCode {
     let w = weak.clone();
     let s = st.clone();
     app.on_logout(move || {
-        let mut g = s.lock().unwrap();
-        g.session = None; // Drop odhlásí relaci Mobilního klíče
-        g.detail = None;
-        g.zfo = None;
-        g.preview = None;
-        g.outgoing.clear();
-        drop(g);
         if let Some(a) = w.upgrade() {
-            a.set_logged_in(false);
-            a.set_received(ModelRc::default());
-            a.set_sent(ModelRc::default());
-            a.set_n_files(ModelRc::default());
-            a.set_n_recipient(SharedString::new());
-            a.set_n_recipient_name(SharedString::new());
-            a.set_n_query(SharedString::new());
-            a.set_n_subject(SharedString::new());
-            a.set_n_to_hands(SharedString::new());
-            a.set_status(SharedString::new());
-            a.set_error(SharedString::new());
+            if a.get_busy() { return; }
+            reset_box(&a, &s);
             a.set_page(0);
         }
     });
@@ -620,7 +680,8 @@ fn main() -> ExitCode {
                     a.set_d_back(2);
                     let mut g = s.lock().unwrap();
                     g.zfo = signed.map(|d| (id.clone(), d));
-                    g.detail = Some((id, received, files));
+                    g.offline = None;
+                    g.detail = Some((id, received.into(), files));
                     drop(g);
                     a.set_page(3);
                 }
@@ -654,7 +715,7 @@ fn main() -> ExitCode {
         let s = st.clone();
         let f = move || {
             let Some((id, received, _)) = s.lock().unwrap().detail.as_ref().map(|d| (d.0.clone(), d.1, ())) else { return };
-            let name = if delivery { format!("DD_{id}.zfo") } else { format!("{}_{id}.zfo", if received { "DZ" } else { "ODZ" }) };
+            let name = if delivery { format!("DD_{id}.zfo") } else { format!("{}_{id}.zfo", received.prefix()) };
             let Some(path) = save_dialog(&name) else { return };
             let s = s.clone();
             work(
@@ -812,6 +873,14 @@ fn main() -> ExitCode {
     let w = weak.clone();
     let s = st.clone();
     app.on_forward(move || {
+        let Some(a) = w.upgrade() else { return };
+        if a.get_busy() || !a.get_logged_in() { return; }
+        if a.get_page() == 3 && has_draft(&a, &s) {
+            a.set_page(7);
+            return;
+        }
+        if !matches!(a.get_page(), 3 | 7) { return; }
+        a.set_page(3);
         let Some((id, received, files)) = s.lock().unwrap().detail.clone() else { return };
         let subject = w.upgrade().map(|a| a.get_d_subject().to_string()).unwrap_or_default();
         let s2 = s.clone();
@@ -825,7 +894,7 @@ fn main() -> ExitCode {
                 g.outgoing = files.clone();
                 let note = match zfo {
                     Some((id, data)) => {
-                        let prefix = if received { "DZ" } else { "ODZ" };
+                        let prefix = received.prefix();
                         g.outgoing.push(Attachment { name: format!("{prefix}_{id}.zfo"), mime: ops::mime_for("x.zfo").into(), content: data });
                         "Přiloženy jsou dokumenty zprávy a původní podepsaná zpráva ZFO. Soubory můžete odebrat."
                     }
@@ -837,9 +906,11 @@ fn main() -> ExitCode {
                 let lower = clean.to_lowercase();
                 let fwd = if ["fwd:", "fw:", "přeposláno:", "preposlano:"].iter().any(|p| lower.starts_with(p)) { clean.to_string() } else { format!("Fwd: {clean}") };
                 a.set_n_subject(fwd.chars().take(255).collect::<String>().into());
-                a.set_n_recipient(SharedString::new());
-                a.set_n_recipient_name(SharedString::new());
+                clear_selection(a, &s3);
                 a.set_n_query(SharedString::new());
+                a.set_n_scope(0);
+                a.set_confirm_check(false);
+                a.set_confirm_text("".into());
                 a.set_n_to_hands(SharedString::new());
                 a.set_n_personal(false);
                 a.set_tab(2);
@@ -849,14 +920,14 @@ fn main() -> ExitCode {
         );
     });
 
-    // Okamžité návrhy z kontaktů při psaní; přímo zadané ID schránky se rovnou převezme.
+    // Dotaz není výběr. Ruční ID musí uživatel výslovně potvrdit.
     let w = weak.clone();
     let s = st.clone();
     app.on_query_changed(move |text| {
         let Some(a) = w.upgrade() else { return };
         let q = fold(text.trim());
-        a.set_n_recipient(ops::valid_box_id(&text).unwrap_or_default().into());
-        a.set_n_recipient_name(SharedString::new());
+        clear_selection(&a, &s);
+        a.set_can_use_id(ops::search_type(&text) == "DBID");
         if q.chars().count() < 2 {
             show_results(&a, &s, vec![], "", String::new());
             return;
@@ -878,6 +949,8 @@ fn main() -> ExitCode {
     let s = st.clone();
     app.on_search_isds(move || {
         let Some(a) = w.upgrade() else { return };
+        if a.get_busy() { return; }
+        clear_selection(&a, &s);
         let q = a.get_n_query().to_string();
         let scope = ["ALL", "PO", "FO", "OVM", "PFO"][a.get_n_scope().clamp(0, 4) as usize];
         let s2 = s.clone();
@@ -901,8 +974,22 @@ fn main() -> ExitCode {
 
     let w = weak.clone();
     let s = st.clone();
+    app.on_use_id(move || {
+        let Some(a) = w.upgrade() else { return };
+        let q = a.get_n_query();
+        if a.get_busy() || !a.get_can_use_id() || ops::search_type(&q) != "DBID" { return; }
+        if let Some(id) = ops::valid_box_id(&q) {
+            clear_selection(&a, &s);
+            a.set_n_recipient(id.into());
+            a.set_error("".into());
+        }
+    });
+
+    let w = weak.clone();
+    let s = st.clone();
     app.on_pick_box(move |i| {
         let Some(a) = w.upgrade() else { return };
+        if a.get_busy() { return; }
         let Some(f) = s.lock().unwrap().results.get(i as usize).cloned() else { return };
         if f.send_options == "NONE" {
             a.set_error("Do této schránky nelze dodat datovou zprávu (schránka je znepřístupněná nebo nepřijímá zprávy).".into());
@@ -916,6 +1003,7 @@ fn main() -> ExitCode {
         if !ty.is_empty() {
             label = format!("{label} · {ty}");
         }
+        a.set_can_use_id(false);
         a.set_n_recipient(f.id.as_str().into());
         a.set_n_recipient_name(label.into());
         a.set_n_query(if f.name.is_empty() { f.id.as_str().into() } else { f.name.as_str().into() });
@@ -1008,8 +1096,7 @@ fn main() -> ExitCode {
                 move |a, id| {
                     s.lock().unwrap().outgoing.clear();
                     a.set_n_files(ModelRc::default());
-                    a.set_n_recipient(SharedString::new());
-                    a.set_n_recipient_name(SharedString::new());
+                    clear_selection(a, &s);
                     a.set_n_query(SharedString::new());
                     a.set_n_subject(SharedString::new());
                     a.set_n_to_hands(SharedString::new());
@@ -1024,6 +1111,11 @@ fn main() -> ExitCode {
         );
     });
 
+}
+
+fn run_app(app: SchrankaApp, st: Shared,
+    #[cfg(feature = "demo")] demo: Option<(std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>, std::path::PathBuf)>,
+) -> ExitCode {
     // Debug builds only: open a given page with sample data for screenshots (no network, no credentials).
     #[cfg(debug_assertions)]
     if let Some(p) = std::env::var("ISDS_SCHRANKA_DEBUG_PAGE").ok().and_then(|v| v.parse::<i32>().ok()) {
@@ -1107,6 +1199,9 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod regression;
 
 #[cfg(test)]
 mod live_prod {

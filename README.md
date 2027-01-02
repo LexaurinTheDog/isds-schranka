@@ -79,6 +79,12 @@ Sestavenou aplikaci spustíte přímo:
 - Windows: `isds-schranka.exe`,
 - Linux: `./isds-schranka`.
 
+## Výběr adresáta a přeposlání (vývojová verze po 0.2.1)
+
+Na kartě „Nová zpráva“ vyberte adresáta z nabídky kontaktů nebo z výsledků „Hledat v ISDS“. Samotné psaní adresáta nevybere. Pokud znáte ID schránky, můžete zvolit „Použít ID bez vyhledání“. Sedm číslic se vyhledává jako IČO. Po změně dotazu nebo filtru vyberte adresáta znovu.
+
+Při přeposlání do rozepsané zprávy zvolte „Zachovat koncept“ pro návrat k detailu bez změny konceptu, nebo „Nahradit koncept“ pro přípravu přeposlání. Přílohy z obou zpráv se nespojí. Koncept se při odhlášení neukládá.
+
 ## Otevření souboru ZFO
 Soubor ZFO (datovou zprávu nebo doručenku) otevřete i bez přihlášení:
 1. Na úvodní stránce klikněte na „Otevřít soubor ZFO…“. Po přihlášení je v otevřené schránce vedle karet Doručené, Odeslané a Nová zpráva tlačítko „Otevřít ZFO…“. Dělá totéž, jen se z otevřeného souboru tlačítkem Zpět vrátíte do schránky. Po přihlášení navíc můžete zprávu otevřenou ze souboru přeposlat.
@@ -91,6 +97,8 @@ Přílohu typu ZFO uvnitř zprávy otevřete kliknutím na její název. Ve Wind
 isds-schranka cesta/k/zprave.zfo
 ```
 Na macOS otevření dvojklikem na soubor zatím nefunguje. Aplikace neověřuje podpis ZFO, jen zobrazí obsah.
+
+Ve vývojové verzi po 0.2.1 se směr zprávy ze souboru určuje podle ID aktivní schránky. Bez jednoznačné shody uvádí PDF údaje odesílatele a adresáta bez označení „Naše“ a „Vaše“. Název souboru směr neurčuje.
 
 ## Autor
 JUDr. Vojtěch Říha, Ph.D., RIHA legal advokátní kancelář s.r.o. Licence MIT.

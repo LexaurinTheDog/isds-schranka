@@ -46,6 +46,8 @@ export component SchrankaApp inherits Window {
     in property <string> status;
     in property <string> error;
     in property <bool> busy;
+    in property <int> work-id;
+    in property <bool> can-use-id;
     // nový profil
     in-out property <int> method: 1;
     in-out property <bool> test-env;
@@ -109,6 +111,7 @@ export component SchrankaApp inherits Window {
     callback query-changed(string);
     callback search-isds();
     callback pick-box(int);
+    callback use-id();
     callback add-files();
     callback remove-file(int);
     callback review-send();
@@ -140,7 +143,7 @@ export component SchrankaApp inherits Window {
                         }
                         if pending-delete != p.name: Button { text: "Přihlásit"; primary: true; enabled: !busy; clicked => { login(p.name); } }
                         if pending-delete != p.name: Button { text: "Smazat…"; enabled: !busy; clicked => { pending-delete = p.name; } }
-                        if pending-delete == p.name: Button { text: "Opravdu smazat"; clicked => { delete-profile(p.name); pending-delete = ""; } }
+                        if pending-delete == p.name: Button { text: "Opravdu smazat"; enabled: !busy; clicked => { delete-profile(p.name); pending-delete = ""; } }
                         if pending-delete == p.name: Button { text: "Ne"; clicked => { pending-delete = ""; } }
                     }
                 }
@@ -153,7 +156,7 @@ export component SchrankaApp inherits Window {
                 Button { text: "Otevřít soubor ZFO…"; enabled: !busy; clicked => { open-zfo(); } }
                 if busy: Button { text: "Zrušit"; clicked => { cancel(); } }
                 Rectangle { horizontal-stretch: 1; }
-                Button { text: "O aplikaci"; clicked => { page = 5; } }
+                Button { text: "O aplikaci"; enabled: !busy; clicked => { page = 5; } }
             }
         }
 
@@ -194,9 +197,9 @@ export component SchrankaApp inherits Window {
             }
             HorizontalBox {
                 padding: 0;
-                Button { text: "Doručené"; primary: tab == 0; clicked => { tab = 0; } }
-                Button { text: "Odeslané"; primary: tab == 1; clicked => { tab = 1; if (sent.length == 0) { load-sent(); } } }
-                Button { text: "Nová zpráva"; primary: tab == 2; clicked => { tab = 2; } }
+                Button { text: "Doručené"; enabled: !busy; primary: tab == 0; clicked => { tab = 0; } }
+                Button { text: "Odeslané"; enabled: !busy; primary: tab == 1; clicked => { tab = 1; if (sent.length == 0) { load-sent(); } } }
+                Button { text: "Nová zpráva"; enabled: !busy; primary: tab == 2; clicked => { tab = 2; } }
                 Button { text: "Otevřít ZFO…"; enabled: !busy; clicked => { open-zfo(); } }
                 Rectangle { horizontal-stretch: 1; }
                 if tab == 0 && inbox-confirmed: Button { text: "Obnovit"; enabled: !busy; clicked => { load-inbox(); } }
@@ -210,6 +213,7 @@ export component SchrankaApp inherits Window {
             }
             if tab == 0 && inbox-confirmed: ListView {
                 for m in received: TouchArea {
+                    enabled: !busy;
                     height: 44px;
                     clicked => { open-message(true, m.id); }
                     Rectangle { background: parent.has-hover ? #eef3fb : transparent; }
@@ -227,6 +231,7 @@ export component SchrankaApp inherits Window {
             }
             if tab == 1: ListView {
                 for m in sent: TouchArea {
+                    enabled: !busy;
                     height: 44px;
                     clicked => { open-message(false, m.id); }
                     Rectangle { background: parent.has-hover ? #eef3fb : transparent; }
@@ -257,9 +262,15 @@ export component SchrankaApp inherits Window {
                     ComboBox {
                         model: ["Vše", "Firmy (PO)", "Osoby (FO)", "Úřady (OVM)", "Podnikatelé (PFO)"];
                         current-index <=> n-scope;
+                        selected(value) => { query-changed(""); }
                         enabled: !busy;
                     }
                     Button { text: "Hledat v ISDS"; enabled: !busy && n-query != ""; clicked => { search-isds(); } }
+                }
+                if can-use-id && n-recipient == "": HorizontalBox {
+                    padding: 0;
+                    Button { text: "Použít ID bez vyhledání"; enabled: !busy; clicked => { use-id(); } }
+                    Rectangle { horizontal-stretch: 1; }
                 }
                 if n-recipient != "": HorizontalBox {
                     padding: 0;
@@ -275,6 +286,7 @@ export component SchrankaApp inherits Window {
                     border-width: 1px; border-color: #c8ced6; border-radius: 4px;
                     ListView {
                         for b[i] in n-results: TouchArea {
+                            enabled: !busy;
                             height: 48px;
                             mouse-cursor: pointer;
                             clicked => { pick-box(i); }
@@ -332,6 +344,7 @@ export component SchrankaApp inherits Window {
                     alignment: start;
                     spacing: 6px;
                     for f[i] in d-files: TouchArea {
+                        enabled: !busy;
                         height: 50px;
                         mouse-cursor: f.previewable ? pointer : default;
                         clicked => { preview-file(i); }
@@ -402,6 +415,18 @@ export component SchrankaApp inherits Window {
             if p-pages.length == 0 && p-text == "": Rectangle { vertical-stretch: 1; }
             if status != "": Note { text: status; }
             if error != "": Error { text: error; }
+        }
+
+        if page == 7: VerticalBox {
+            Heading { text: "Nahradit rozepsanou zprávu?"; }
+            Text { text: "Přeposláním nahradíte adresáta, věc a všechny přílohy rozepsané zprávy. Původní koncept se neuloží."; wrap: word-wrap; }
+            HorizontalBox {
+                padding: 0;
+                Button { text: "Zachovat koncept"; primary: true; clicked => { page = 3; } }
+                Button { text: "Nahradit koncept"; clicked => { forward(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
         }
 
         // ---------- 4 potvrzení odeslání ----------
